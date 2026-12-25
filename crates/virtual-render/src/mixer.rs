@@ -12,6 +12,7 @@ use virtual_media::{RgbaFrame, VideoFramePayload};
 
 use crate::crossing::{CrossingTargets, DeckCrossing, PICTURES};
 use crate::deck_effect::{DeckEffectPass, DeckEffectRuntime};
+use crate::generator::GeneratorTexture;
 use crate::{CompressedTexture, DeckPackageSlot, UploadError};
 
 #[repr(C)]
@@ -1165,6 +1166,8 @@ pub enum MixerUploadError {
     InvalidRgbaExtent,
     #[error("upload HAP texture: {0}")]
     Compressed(#[from] UploadError),
+    #[error("the picture was not drawn by this renderer")]
+    ForeignTexture,
     #[error("unsupported HAP plane combination")]
     UnsupportedHapPlanes,
 }
@@ -1176,6 +1179,8 @@ enum TextureResource {
         extent: [u32; 2],
     },
     Compressed(CompressedTexture),
+    /// Drawn by a generator, which gets it back when the deck moves on.
+    Generated(Arc<GeneratorTexture>),
 }
 
 impl TextureResource {
@@ -1183,6 +1188,7 @@ impl TextureResource {
         match self {
             Self::Rgba { view, .. } => view,
             Self::Compressed(texture) => &texture.view,
+            Self::Generated(texture) => &texture.view,
         }
     }
 
@@ -1190,6 +1196,7 @@ impl TextureResource {
         match self {
             Self::Rgba { extent, .. } => *extent,
             Self::Compressed(texture) => texture.visible_extent,
+            Self::Generated(texture) => texture.extent,
         }
     }
 }
@@ -1655,6 +1662,15 @@ impl FourDeckCompositor {
         let source = match payload {
             VideoFramePayload::Rgba8(frame) => DeckSource {
                 primary: upload_rgba(device, queue, frame)?,
+                secondary: None,
+                kind: 0,
+            },
+            VideoFramePayload::Texture(frame) => DeckSource {
+                primary: TextureResource::Generated(
+                    Arc::clone(&frame.texture)
+                        .downcast()
+                        .map_err(|_| MixerUploadError::ForeignTexture)?,
+                ),
                 secondary: None,
                 kind: 0,
             },

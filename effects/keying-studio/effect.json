@@ -1,0 +1,399 @@
+{
+  "format": "virtual-effect",
+  "version": 2,
+  "id": "keying-studio",
+  "name": "Keying Studio",
+  "description": "Cut a subject out of a green or blue screen, or drop dark or bright areas. Clean the matte, remove spill and mask off the studio.",
+  "role": "effect",
+  "targets": [
+    "deck"
+  ],
+  "abi": "deck-v1",
+  "shader": "keying_studio.wgsl",
+  "vertex_entry": "vs_main",
+  "fragment_entry": "fs_main",
+  "parameters": [
+    {
+      "id": "view",
+      "label": "View",
+      "minimum": 0,
+      "maximum": 4,
+      "default": 0,
+      "group": "Key",
+      "control": "choice",
+      "options": [
+        {
+          "label": "Result",
+          "value": 0
+        },
+        {
+          "label": "Key matte",
+          "value": 1
+        },
+        {
+          "label": "Finished matte",
+          "value": 2
+        },
+        {
+          "label": "Cleaned picture",
+          "value": 3
+        },
+        {
+          "label": "Source",
+          "value": 4
+        }
+      ]
+    },
+    {
+      "id": "method",
+      "label": "Remove",
+      "minimum": 0,
+      "maximum": 3,
+      "default": 0,
+      "group": "Key",
+      "control": "choice",
+      "options": [
+        {
+          "label": "A color (chroma)",
+          "value": 0
+        },
+        {
+          "label": "A color (exact RGB)",
+          "value": 1
+        },
+        {
+          "label": "Dark areas",
+          "value": 2
+        },
+        {
+          "label": "Bright areas",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "id": "key-red",
+      "label": "Key red",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0,
+      "group": "Key"
+    },
+    {
+      "id": "key-green",
+      "label": "Key green",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 1,
+      "group": "Key"
+    },
+    {
+      "id": "key-blue",
+      "label": "Key blue",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0,
+      "group": "Key"
+    },
+    {
+      "id": "tolerance",
+      "label": "Tolerance",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0.12,
+      "group": "Key"
+    },
+    {
+      "id": "softness",
+      "label": "Softness",
+      "minimum": 0,
+      "maximum": 0.5,
+      "default": 0.08,
+      "group": "Key"
+    },
+    {
+      "id": "clip-low",
+      "label": "Clear screen",
+      "minimum": 0,
+      "maximum": 0.95,
+      "default": 0,
+      "group": "Matte"
+    },
+    {
+      "id": "clip-high",
+      "label": "Fill subject",
+      "minimum": 0,
+      "maximum": 0.95,
+      "default": 0,
+      "group": "Matte"
+    },
+    {
+      "id": "grow",
+      "label": "Shrink / grow",
+      "minimum": -20,
+      "maximum": 20,
+      "default": 0,
+      "group": "Matte"
+    },
+    {
+      "id": "feather",
+      "label": "Feather",
+      "minimum": 0,
+      "maximum": 20,
+      "default": 0,
+      "group": "Matte"
+    },
+    {
+      "id": "spill",
+      "label": "Spill removal",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0.8,
+      "group": "Spill and edges"
+    },
+    {
+      "id": "spill-light",
+      "label": "Keep brightness",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0,
+      "group": "Spill and edges"
+    },
+    {
+      "id": "edge-repair",
+      "label": "Edge color repair",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0,
+      "group": "Spill and edges"
+    },
+    {
+      "id": "garbage",
+      "label": "Keep only",
+      "minimum": 0,
+      "maximum": 2,
+      "default": 0,
+      "group": "Garbage matte",
+      "control": "choice",
+      "options": [
+        {
+          "label": "Off",
+          "value": 0
+        },
+        {
+          "label": "Rectangle",
+          "value": 1
+        },
+        {
+          "label": "Ellipse",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "id": "garbage-x",
+      "label": "Area X",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0.5,
+      "group": "Garbage matte"
+    },
+    {
+      "id": "garbage-y",
+      "label": "Area Y",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0.5,
+      "group": "Garbage matte"
+    },
+    {
+      "id": "garbage-width",
+      "label": "Area width",
+      "minimum": 0,
+      "maximum": 1.5,
+      "default": 0.8,
+      "group": "Garbage matte"
+    },
+    {
+      "id": "garbage-height",
+      "label": "Area height",
+      "minimum": 0,
+      "maximum": 1.5,
+      "default": 0.9,
+      "group": "Garbage matte"
+    },
+    {
+      "id": "garbage-feather",
+      "label": "Area feather",
+      "minimum": 0,
+      "maximum": 0.5,
+      "default": 0.02,
+      "group": "Garbage matte"
+    },
+    {
+      "id": "holdout",
+      "label": "Never key",
+      "minimum": 0,
+      "maximum": 2,
+      "default": 0,
+      "group": "Holdout",
+      "control": "choice",
+      "options": [
+        {
+          "label": "Off",
+          "value": 0
+        },
+        {
+          "label": "Rectangle",
+          "value": 1
+        },
+        {
+          "label": "Ellipse",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "id": "holdout-x",
+      "label": "Held X",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0.5,
+      "group": "Holdout"
+    },
+    {
+      "id": "holdout-y",
+      "label": "Held Y",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0.5,
+      "group": "Holdout"
+    },
+    {
+      "id": "holdout-width",
+      "label": "Held width",
+      "minimum": 0,
+      "maximum": 1.5,
+      "default": 0.2,
+      "group": "Holdout"
+    },
+    {
+      "id": "holdout-height",
+      "label": "Held height",
+      "minimum": 0,
+      "maximum": 1.5,
+      "default": 0.2,
+      "group": "Holdout"
+    },
+    {
+      "id": "holdout-feather",
+      "label": "Held feather",
+      "minimum": 0,
+      "maximum": 0.5,
+      "default": 0.02,
+      "group": "Holdout"
+    }
+  ],
+  "presets": [
+    {
+      "id": "green-screen",
+      "label": "Green screen",
+      "description": "Standard chroma green. Use Find screen color to match the footage.",
+      "values": {
+        "method": 0,
+        "key-red": 0,
+        "key-green": 0.694,
+        "key-blue": 0.251,
+        "tolerance": 0.14,
+        "softness": 0.1,
+        "spill": 0.8,
+        "clip-low": 0,
+        "clip-high": 0,
+        "grow": 0,
+        "feather": 0,
+        "edge-repair": 0,
+        "spill-light": 0
+      }
+    },
+    {
+      "id": "blue-screen",
+      "label": "Blue screen",
+      "description": "Standard chroma blue.",
+      "values": {
+        "method": 0,
+        "key-red": 0,
+        "key-green": 0.278,
+        "key-blue": 0.733,
+        "tolerance": 0.14,
+        "softness": 0.1,
+        "spill": 0.8,
+        "clip-low": 0,
+        "clip-high": 0,
+        "grow": 0,
+        "feather": 0,
+        "edge-repair": 0,
+        "spill-light": 0
+      }
+    },
+    {
+      "id": "fine-edges",
+      "label": "Hair and fine edges",
+      "description": "Wide, soft edge with the screen color taken out of it. Keeps the key color.",
+      "values": {
+        "tolerance": 0.07,
+        "softness": 0.14,
+        "clip-low": 0.05,
+        "clip-high": 0.15,
+        "grow": 0,
+        "feather": 0,
+        "spill": 1,
+        "spill-light": 0.4,
+        "edge-repair": 1
+      }
+    },
+    {
+      "id": "hard-edge",
+      "label": "Tight edge",
+      "description": "Pulls the edge in by two pixels to hide a dark or colored rim. Keeps the key color.",
+      "values": {
+        "clip-low": 0.15,
+        "clip-high": 0.15,
+        "grow": -2,
+        "feather": 1,
+        "spill": 1
+      }
+    },
+    {
+      "id": "black-background",
+      "label": "Black background",
+      "description": "For light, smoke and graphics on black.",
+      "values": {
+        "method": 2,
+        "tolerance": 0.04,
+        "softness": 0.25,
+        "clip-low": 0,
+        "clip-high": 0,
+        "grow": 0,
+        "feather": 0,
+        "edge-repair": 0,
+        "spill-light": 0
+      }
+    },
+    {
+      "id": "white-background",
+      "label": "White background",
+      "description": "For ink and artwork on white.",
+      "values": {
+        "method": 3,
+        "tolerance": 0.06,
+        "softness": 0.2,
+        "clip-low": 0,
+        "clip-high": 0,
+        "grow": 0,
+        "feather": 0,
+        "edge-repair": 0,
+        "spill-light": 0
+      }
+    }
+  ]
+}

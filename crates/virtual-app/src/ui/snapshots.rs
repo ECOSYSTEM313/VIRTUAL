@@ -523,11 +523,34 @@ const SIZES: [[f32; 2]; 3] = [[1024.0, 640.0], [1280.0, 720.0], [1728.0, 1080.0]
 
 /// Every screen worth looking at, as a name and the change that opens it.
 #[allow(clippy::type_complexity)]
-const SCREENS: [(&str, fn(&mut UiState)); 14] = [
+const SCREENS: [(&str, fn(&mut UiState)); 15] = [
     ("performance", |_| {}),
     ("clip", |state| state.inspector = InspectorTab::Clip),
     ("effects", |state| {
         state.inspector = InspectorTab::Deck(deck::Section::Effects);
+    }),
+    ("keying", |state| {
+        state.inspector = InspectorTab::Deck(deck::Section::Effects);
+        let packages = &state.deck_effect_packages;
+        let package = packages
+            .iter()
+            .find(|package| package.id == keying::PACKAGE);
+        // An empty show has no packages loaded.
+        let schema = package.map_or(&[][..], |package| &package.parameters);
+        let value = |parameter: &virtual_render::EffectParameterSchema| EffectParameterValue {
+            id: parameter.id.clone(),
+            value: if parameter.id == "view" {
+                1.0
+            } else {
+                parameter.default
+            },
+        };
+        state.deck_packages[0] = DeckPackageSlot {
+            package_id: keying::PACKAGE.to_owned(),
+            parameters: schema.iter().map(value).collect(),
+            ..DeckPackageSlot::default()
+        };
+        state.screen_color_notes[0] = keying::use_screen_color(&mut state.deck_packages[0], None);
     }),
     ("modulation", |state| {
         state.inspector = InspectorTab::Deck(deck::Section::Modulation);

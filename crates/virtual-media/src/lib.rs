@@ -18,6 +18,7 @@ mod frame_reader;
 mod keyframe;
 mod mixer;
 mod movie_export;
+mod painter;
 mod probe;
 mod record;
 mod schedule;
@@ -54,6 +55,7 @@ pub use mixer::{
     MediaImporter, SubmitError, crossfade_gains,
 };
 pub use movie_export::{MoviePreset, MovieWriter};
+pub use painter::{GeneratorPainter, PainterFactory, TextureFrame};
 pub use probe::{AlphaMode, DecodePath, MediaHealth, MovieMetadata, ProbeError, probe_movie};
 pub use record::{CameraRecorder, CameraRecordingResult};
 pub use schedule::{

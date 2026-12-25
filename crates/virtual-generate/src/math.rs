@@ -121,6 +121,10 @@ impl Mat3 {
         rows: [Vec3::X, Vec3::Y, Vec3::Z],
     };
 
+    pub const fn rows(&self) -> [Vec3; 3] {
+        self.rows
+    }
+
     pub fn rotation_x(angle: f32) -> Self {
         let (s, c) = angle.sin_cos();
         Self {

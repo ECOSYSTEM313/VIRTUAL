@@ -402,6 +402,26 @@ impl State {
         paths
     }
 
+    /// Starts the search for a deck's screen color and uses the answer, which
+    /// comes a frame or two later. It draws on its own, so it has to run
+    /// before the frame that draws the mix is recorded.
+    pub(crate) fn sync_screen_color(&mut self) {
+        if let Some((deck, color)) = self.screen_color_finder.poll(&self.gpu.device) {
+            self.ui.screen_color_notes[deck] =
+                crate::ui::keying::use_screen_color(&mut self.ui.deck_packages[deck], color);
+        }
+        if let Some(deck) = self.screen_color_wanted.take() {
+            self.screen_color_finder.look(
+                &self.gpu.device,
+                &self.gpu.queue,
+                &mut self.compositor,
+                deck.index(),
+                self.ui.effects[deck.index()],
+                self.performance_started.elapsed().as_secs_f32(),
+            );
+        }
+    }
+
     pub(crate) fn refresh_effect_registry(&mut self) {
         let roots = effect_resource_roots(&self.workspace);
         let mut previous = self.ui.effect_packages.clone();

@@ -333,6 +333,8 @@ impl State {
             }
             Err(error) => self.project_status = format!("Open failed: {error}"),
         }
+        // Whoever started this from a terminal or a script reads it there.
+        log::info!("{}", self.project_status);
     }
 
     fn save_before_open(&mut self, pending: PendingProjectOpen) {

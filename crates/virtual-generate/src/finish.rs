@@ -4,7 +4,7 @@
 use std::f32::consts::{PI, TAU};
 
 use crate::parallel::rows;
-use crate::settings::GeneratorSettings;
+use crate::picture::Picture;
 
 /// Glow is soft, so it is worked out on a picture this many times smaller.
 const GLOW_SHRINK: usize = 4;
@@ -20,21 +20,16 @@ pub(crate) struct Finish {
 }
 
 impl Finish {
-    pub fn run(
-        &mut self,
-        settings: &GeneratorSettings,
-        extent: [usize; 2],
-        picture: &[[f32; 3]],
-        out: &mut [u8],
-    ) {
-        let wedges = settings.kaleidoscope.round() as u32;
+    pub fn run(&mut self, frame: &Picture, picture: &[[f32; 3]], out: &mut [u8]) {
+        let extent = frame.extent.map(|side| side as usize);
+        let wedges = frame.wedges;
         if wedges > 1 {
             self.mirror(extent, wedges, picture);
         }
         let picture = if wedges > 1 { &self.mirrored } else { picture };
-        let transparent = settings.transparent;
+        let transparent = frame.transparent;
         let width = extent[0];
-        if settings.glow <= 0.0 {
+        if frame.glow <= 0.0 {
             rows(out, width * 4, |first, bytes| {
                 let pixels = &picture[first * width..];
                 for (pixel, rgba) in pixels.iter().zip(bytes.chunks_exact_mut(4)) {
@@ -45,7 +40,7 @@ impl Finish {
         }
         let small = extent.map(|side| side.div_ceil(GLOW_SHRINK));
         blur(picture, extent, small, &mut self.glow, &mut self.scratch);
-        let strength = settings.glow * 1.6;
+        let strength = frame.glow * 1.6;
         let glow = &self.glow;
         let along = |index: usize, count: usize| {
             let at = ((index as f32 + 0.5) / GLOW_SHRINK as f32 - 0.5).max(0.0);
@@ -258,12 +253,20 @@ fn to_byte(value: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{AudioBands, Generator, GeneratorSettings};
 
     const EXTENT: [usize; 2] = [96, 64];
 
-    fn run(settings: &GeneratorSettings, picture: &[[f32; 3]]) -> Vec<u8> {
+    fn run(settings: GeneratorSettings, light: &[[f32; 3]]) -> Vec<u8> {
         let mut out = vec![0; EXTENT[0] * EXTENT[1] * 4];
-        Finish::default().run(settings, EXTENT, picture, &mut out);
+        let settings = GeneratorSettings {
+            resolution: EXTENT.map(|side| side as u32),
+            ..settings
+        };
+        Generator::new(settings).render_with(0.0, AudioBands::default(), |picture| {
+            Finish::default().run(picture, light, &mut out);
+            Default::default()
+        });
         out
     }
 
@@ -279,9 +282,9 @@ mod tests {
 
     #[test]
     fn glow_only_adds_light_and_spreads_it() {
-        let plain = run(&GeneratorSettings::default(), &dot());
+        let plain = run(GeneratorSettings::default(), &dot());
         let glowing = run(
-            &GeneratorSettings {
+            GeneratorSettings {
                 glow: 0.8,
                 ..Default::default()
             },
@@ -300,7 +303,7 @@ mod tests {
             kaleidoscope: 4.0,
             ..Default::default()
         };
-        let out = run(&settings, &dot());
+        let out = run(settings, &dot());
         let alpha = |x: usize, y: usize| i32::from(out[(y * EXTENT[0] + x) * 4 + 3]);
         let [width, height] = EXTENT;
         let mut lit = 0;
@@ -314,9 +317,9 @@ mod tests {
         assert!(lit > 100, "{lit}");
         // One wedge is the untouched picture.
         assert_eq!(
-            run(&GeneratorSettings::default(), &dot()),
+            run(GeneratorSettings::default(), &dot()),
             run(
-                &GeneratorSettings {
+                GeneratorSettings {
                     kaleidoscope: 1.2,
                     ..Default::default()
                 },

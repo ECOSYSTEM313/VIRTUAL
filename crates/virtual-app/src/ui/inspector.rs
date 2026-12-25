@@ -145,6 +145,7 @@ impl Performance<'_, '_> {
                 mod_sources: state.mod_sources[index],
                 package: &mut state.deck_packages[index],
                 packages: &state.deck_effect_packages,
+                screen_color_note: &state.screen_color_notes[index],
                 generator: self.metrics.generator_stats[index],
                 generator_window: &mut state.generator_windows[index],
             },

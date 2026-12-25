@@ -1,7 +1,8 @@
 //! Bounded decoder actor used by each active mixer deck.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -15,6 +16,7 @@ use virtual_generate::{
 use virtual_hap::Decoder as HapDecoder;
 
 use crate::capture_interrupt::CaptureCancellation;
+use crate::painter::{GeneratorPainter, PainterFactory, TextureFrame};
 
 use crate::{
     AudvisStreamReceiver, AudvisStreamStats, CameraConfig, DecodePath, FfmpegVideoDecoder,
@@ -52,9 +54,22 @@ enum DecoderCommand {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DecoderEvent {
-    Loaded { generation: u64 },
-    Ended { generation: u64 },
-    Error { generation: u64, message: String },
+    Loaded {
+        generation: u64,
+    },
+    Ended {
+        generation: u64,
+    },
+    Error {
+        generation: u64,
+        message: String,
+    },
+    /// The generator could not be drawn on the graphics card. It goes on, on
+    /// the processor.
+    PainterFailed {
+        generation: u64,
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -109,8 +124,12 @@ impl ArmedDecoderFailure {
 /// Lock-free exchange between the render thread and a generator session:
 /// live sound and tempo in, last-frame statistics out. Neither side waits,
 /// so a frame may mix two neighbouring moments of sound, which nobody sees.
-#[derive(Debug)]
 struct GeneratorLink {
+    factory: Mutex<Option<PainterFactory>>,
+    /// Counts changes of `factory`, so the worker need not lock to look.
+    factory_version: AtomicU32,
+    /// Whether frames are wanted in memory as well.
+    in_memory: AtomicBool,
     bands: [AtomicU32; 3],
     spectrum: [AtomicU32; SPECTRUM_BINS],
     scope: [AtomicU32; SCOPE_POINTS],
@@ -128,6 +147,9 @@ struct GeneratorLink {
 impl Default for GeneratorLink {
     fn default() -> Self {
         let link = Self {
+            factory: Mutex::default(),
+            factory_version: AtomicU32::default(),
+            in_memory: AtomicBool::default(),
             bands: Default::default(),
             spectrum: std::array::from_fn(|_| AtomicU32::default()),
             scope: std::array::from_fn(|_| AtomicU32::default()),
@@ -143,6 +165,15 @@ impl Default for GeneratorLink {
         };
         link.set_input(&GeneratorInput::default());
         link
+    }
+}
+
+impl std::fmt::Debug for GeneratorLink {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GeneratorLink")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
     }
 }
 
@@ -184,7 +215,9 @@ impl GeneratorLink {
             Ordering::Relaxed,
         );
         self.flags.store(
-            u32::from(stats.truncated) | (u32::from(stats.planar) << 1),
+            u32::from(stats.truncated)
+                | (u32::from(stats.planar) << 1)
+                | (u32::from(stats.graphics_card) << 2),
             Ordering::Relaxed,
         );
         self.generate_micros
@@ -207,6 +240,7 @@ impl GeneratorLink {
             depth: depths & 0xFFFF,
             truncated: flags & 1 != 0,
             planar: flags & 2 != 0,
+            graphics_card: flags & 4 != 0,
             generate_micros: self.generate_micros.load(Ordering::Relaxed),
             render_micros: self.render_micros.load(Ordering::Relaxed),
             grid: [
@@ -366,6 +400,28 @@ impl DeckDecoder {
         self.generator_link.set_input(input);
     }
 
+    /// Has generators drawn by painters from `factory`, or on the processor
+    /// without one. Takes effect at once and lasts for later generators. If
+    /// the painter fails, the deck falls back to the processor until this is
+    /// called again.
+    pub fn set_generator_painter(&self, factory: Option<PainterFactory>) {
+        *self
+            .generator_link
+            .factory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = factory;
+        self.generator_link
+            .factory_version
+            .fetch_add(1, Ordering::Release);
+    }
+
+    /// While `wanted`, frames drawn elsewhere also carry their pixels.
+    pub fn set_generator_in_memory(&self, wanted: bool) {
+        self.generator_link
+            .in_memory
+            .store(wanted, Ordering::Relaxed);
+    }
+
     pub fn generator_stats(&self) -> GeneratorStats {
         self.generator_link.stats()
     }
@@ -421,6 +477,7 @@ enum Session {
     },
     Generator {
         generator: Box<Generator>,
+        easel: Easel,
         generation: u64,
         sequence: u64,
         /// Seconds of generated time; also the frame PTS.
@@ -496,6 +553,7 @@ impl Session {
             },
             Self::Generator {
                 generator,
+                easel,
                 generation,
                 sequence,
                 clock,
@@ -509,9 +567,7 @@ impl Session {
                     *next_due = now;
                 }
                 let interval = 1.0 / f64::from(generator.settings().fps.max(1));
-                let [width, height] = generator.extent();
-                let mut data = pool.acquire(width as usize * height as usize * 4);
-                generator.render(*clock, link.input(), &mut data);
+                let payload = easel.draw(generator, *clock, pool, link);
                 link.publish(generator.stats());
                 let micros = |seconds: f64| (seconds * 1_000_000.0).round() as i64;
                 let pts = MediaTime::new(micros(*clock), 1_000_000).map_err(|e| e.to_string())?;
@@ -520,10 +576,7 @@ impl Session {
                     duration: MediaTime::new(micros(interval), 1_000_000).ok(),
                     generation: *generation,
                     sequence: *sequence,
-                    payload: VideoFramePayload::Rgba8(RgbaFrame {
-                        extent: [width, height],
-                        data,
-                    }),
+                    payload,
                 };
                 *sequence += 1;
                 *clock += interval;
@@ -576,6 +629,105 @@ impl Session {
             }
             Self::Hap { .. } | Self::Ffmpeg { .. } | Self::AudvisStream { .. } => None,
         }
+    }
+}
+
+/// Where a generator's pictures are drawn: by a painter that was handed in,
+/// or by the processor when there is none or it failed.
+#[derive(Default)]
+struct Easel {
+    painter: Option<Box<dyn GeneratorPainter>>,
+    /// The factory it came from, as counted by the link.
+    version: u32,
+    failure: Option<String>,
+}
+
+impl Easel {
+    fn draw(
+        &mut self,
+        generator: &mut Generator,
+        time: f64,
+        pool: &FrameBufferPool,
+        link: &GeneratorLink,
+    ) -> VideoFramePayload {
+        self.follow(generator, link);
+        let input = link.input();
+        let extent = generator.extent();
+        let bytes = extent[0] as usize * extent[1] as usize * 4;
+        if let Some(painter) = &mut self.painter {
+            let mut pixels = link
+                .in_memory
+                .load(Ordering::Relaxed)
+                .then(|| pool.acquire(bytes));
+            let mut texture = Err(String::new());
+            let drawn = catch_unwind(AssertUnwindSafe(|| {
+                generator.render_with(time, input, |picture| {
+                    match painter.paint(picture, pixels.as_deref_mut()) {
+                        Ok((handle, painted)) => {
+                            texture = Ok(handle);
+                            painted
+                        }
+                        Err(message) => {
+                            texture = Err(message);
+                            Default::default()
+                        }
+                    }
+                });
+            }));
+            if drawn.is_err() {
+                texture = Err("the graphics driver interface stopped working".to_owned());
+            }
+            match texture {
+                Ok(texture) => {
+                    return VideoFramePayload::Texture(TextureFrame {
+                        extent,
+                        texture,
+                        pixels: pixels.map(|data| RgbaFrame { extent, data }),
+                    });
+                }
+                Err(message) => self.fail(message, generator),
+            }
+        }
+        // After a failure this is the same moment again, so nothing moves
+        // twice.
+        let mut data = pool.acquire(bytes);
+        generator.render(time, input, &mut data);
+        VideoFramePayload::Rgba8(RgbaFrame { extent, data })
+    }
+
+    /// Changes painters when another factory was handed in.
+    fn follow(&mut self, generator: &mut Generator, link: &GeneratorLink) {
+        let version = link.factory_version.load(Ordering::Acquire);
+        if self.version == version {
+            return;
+        }
+        self.version = version;
+        let factory = link
+            .factory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let had_painter = self.painter.take().is_some();
+        let Some(factory) = factory else {
+            if had_painter {
+                generator.restart_picture();
+            }
+            return;
+        };
+        match catch_unwind(AssertUnwindSafe(|| factory())) {
+            Ok(Ok(painter)) => {
+                self.painter = Some(painter);
+                generator.restart_picture();
+            }
+            Ok(Err(message)) => self.fail(message, generator),
+            Err(_) => self.fail("the painter could not be set up".to_owned(), generator),
+        }
+    }
+
+    fn fail(&mut self, message: String, generator: &mut Generator) {
+        self.painter = None;
+        self.failure = Some(message);
+        generator.restart_picture();
     }
 }
 
@@ -652,6 +804,14 @@ fn decoder_loop(
                         failure.record_frame(generation);
                     }
                     pending = Some(frame);
+                    if let Session::Generator { easel, .. } = active
+                        && let Some(message) = easel.failure.take()
+                    {
+                        let _ = events.send(DecoderEvent::PainterFailed {
+                            generation,
+                            message,
+                        });
+                    }
                 }
                 Ok(None) => {
                     if active.is_live() {
@@ -857,6 +1017,7 @@ fn handle_command(
             }
             *session = Some(Session::Generator {
                 generator: Box::new(Generator::new(settings)),
+                easel: Easel::default(),
                 generation,
                 sequence: 0,
                 clock: 0.0,
@@ -1003,10 +1164,123 @@ mod tests {
         let stats = GeneratorStats {
             grid: [640, 360],
             planar: true,
+            graphics_card: true,
             ..Default::default()
         };
         link.publish(stats);
         assert_eq!(link.stats(), stats);
+    }
+
+    /// Paints until it is told to fail, and remembers what it saw.
+    struct TestPainter {
+        failing: Arc<AtomicBool>,
+        panics: bool,
+        fresh: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl GeneratorPainter for TestPainter {
+        fn paint(
+            &mut self,
+            picture: &virtual_generate::Picture,
+            pixels: Option<&mut [u8]>,
+        ) -> Result<
+            (
+                Arc<dyn std::any::Any + Send + Sync>,
+                virtual_generate::Painted,
+            ),
+            String,
+        > {
+            if self.failing.load(Ordering::Relaxed) {
+                assert!(!self.panics, "a driver bug");
+                return Err("the card is gone".to_owned());
+            }
+            self.fresh.lock().unwrap().push(picture.fresh);
+            if let Some(pixels) = pixels {
+                pixels.fill(7);
+            }
+            Ok((Arc::new(picture.extent), Default::default()))
+        }
+    }
+
+    #[test]
+    fn a_painter_is_used_until_it_fails_and_the_processor_takes_over() {
+        for panics in [false, true] {
+            let decoder = DeckDecoder::spawn(1);
+            let failing = Arc::new(AtomicBool::new(false));
+            let fresh = Arc::new(Mutex::new(Vec::new()));
+            let factory: PainterFactory = {
+                let (failing, fresh) = (failing.clone(), fresh.clone());
+                Arc::new(move || {
+                    Ok(Box::new(TestPainter {
+                        failing: failing.clone(),
+                        panics,
+                        fresh: fresh.clone(),
+                    }))
+                })
+            };
+            decoder.set_generator_painter(Some(factory.clone()));
+            decoder.connect_generator(small_generator(), 3);
+            let find = |wanted: &dyn Fn(&VideoFramePayload) -> bool| {
+                (0..100)
+                    .map(|_| next_rgba(&decoder).payload)
+                    .find(|payload| wanted(payload))
+                    .is_some()
+            };
+            assert!(find(&|payload| matches!(
+                payload,
+                VideoFramePayload::Texture(frame)
+                    if frame.pixels.is_none() && frame.texture.is::<[u32; 2]>()
+            )));
+            decoder.set_generator_in_memory(true);
+            assert!(find(&|payload| matches!(
+                payload,
+                VideoFramePayload::Texture(TextureFrame { pixels: Some(pixels), .. })
+                    if pixels.data.iter().all(|byte| *byte == 7)
+            )));
+            let seen = fresh.lock().unwrap().clone();
+            assert!(seen[0] && !seen[1..].contains(&true));
+
+            failing.store(true, Ordering::Relaxed);
+            let lit = |payload: &VideoFramePayload| {
+                matches!(payload, VideoFramePayload::Rgba8(frame)
+                    if frame.data.iter().any(|byte| *byte != 0))
+            };
+            assert!(find(&lit), "the deck keeps playing");
+            let event =
+                std::iter::from_fn(|| decoder.recv_event_timeout(Duration::from_secs(5)).ok())
+                    .find(|event| !matches!(event, DecoderEvent::Loaded { .. }));
+            assert!(matches!(
+                event,
+                Some(DecoderEvent::PainterFailed { generation: 3, .. })
+            ));
+            // Handing in a painter again is another try, without a restart.
+            failing.store(false, Ordering::Relaxed);
+            decoder.set_generator_painter(Some(factory));
+            assert!(find(&|payload| matches!(
+                payload,
+                VideoFramePayload::Texture(_)
+            )));
+            decoder.set_generator_painter(None);
+            assert!(find(&lit));
+        }
+    }
+
+    #[test]
+    fn a_painter_that_cannot_be_made_leaves_the_processor_at_work() {
+        let decoder = DeckDecoder::spawn(1);
+        decoder.set_generator_painter(Some(Arc::new(|| Err("no such card".to_owned()))));
+        decoder.connect_generator(small_generator(), 1);
+        assert!(matches!(
+            next_rgba(&decoder).payload,
+            VideoFramePayload::Rgba8(_)
+        ));
+        assert_eq!(
+            [(); 2].map(|()| decoder.recv_event_timeout(Duration::from_secs(5)).unwrap())[1],
+            DecoderEvent::PainterFailed {
+                generation: 1,
+                message: "no such card".to_owned()
+            }
+        );
     }
 
     #[test]

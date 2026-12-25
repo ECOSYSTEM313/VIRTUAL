@@ -6,11 +6,13 @@
 mod crossing;
 mod deck_effect;
 pub mod effect_manifest;
+mod generator;
 pub mod gpu;
 pub mod graph_plan;
 pub mod mixer;
 pub mod program;
 pub mod readback;
+mod screen_color;
 pub mod triangle;
 pub mod upload;
 
@@ -26,6 +28,7 @@ pub use effect_manifest::{
     EffectPresetSchema, EffectRegistry, EffectResourceSchema, MAX_EFFECT_PASSES,
     ValidatedEffectPackage, discover_effect_packages, load_effect_package,
 };
+pub use generator::GeneratorCanvas;
 pub use gpu::{Gpu, PresentSurface, SurfaceAcquireStatus, SurfaceAcquisition};
 pub use graph_plan::{BuiltInRenderStage, FusedDeckNodes, LoweredPlanError, LoweredRenderPlan};
 pub use mixer::{
@@ -42,5 +45,6 @@ pub use program::{
     PresentationOptions, ProgramPresenter, ProgramTarget,
 };
 pub use readback::{ProgramReadback, ReadbackFrame};
+pub use screen_color::ScreenColorFinder;
 pub use triangle::{Globals, TrianglePass};
 pub use upload::{CompressedTexture, UploadError};

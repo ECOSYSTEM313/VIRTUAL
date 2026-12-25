@@ -32,10 +32,31 @@ pub(crate) struct SavedLook {
     pub settings: GeneratorSettings,
 }
 
+/// Drawing on the graphics card. This belongs to the computer, not to the
+/// show, so projects do not store it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CardDrawing {
+    pub available: bool,
+    pub wanted: bool,
+    /// Why each deck gave up on it, until it is switched on again.
+    pub failures: [Option<String>; 4],
+}
+
+impl Default for CardDrawing {
+    fn default() -> Self {
+        Self {
+            available: true,
+            wanted: true,
+            failures: Default::default(),
+        }
+    }
+}
+
 /// Everything the generator windows share.
 #[derive(Default)]
 pub(crate) struct GeneratorStudio {
     pub looks: Vec<SavedLook>,
+    pub card: CardDrawing,
     name: String,
     back: [Vec<GeneratorSettings>; 4],
     family: [Option<Family>; 4],
@@ -269,8 +290,13 @@ fn stats_line(
     ui.horizontal_wrapped(|ui| {
         ui.label(settings.pattern.family().label());
         if stats.grid != [0, 0] {
+            let hint = if stats.graphics_card {
+                "Computed for every pixel"
+            } else {
+                "Computed on this grid and enlarged smoothly to the output"
+            };
             ui.label(format!("{}×{} points", stats.grid[0], stats.grid[1]))
-                .on_hover_text("Computed on this grid and enlarged smoothly to the output");
+                .on_hover_text(hint);
         } else {
             ui.label(format!("{} segments", stats.segments));
             if stats.depth < stats.requested_depth {
@@ -285,8 +311,22 @@ fn stats_line(
         }
         let [width, height] = settings.resolution;
         let milliseconds = stats.render_micros as f32 / 1000.0;
-        ui.weak(format!("{width}×{height} · {milliseconds:.1} ms"))
-            .on_hover_text("Time for the last generated frame, including geometry rebuilds");
+        let (place, hint) = if stats.graphics_card {
+            (
+                "graphics card",
+                "Time to prepare the last frame, including geometry rebuilds and any wait for \
+                 the graphics card, which draws it",
+            )
+        } else {
+            (
+                "processor",
+                "Time for the last generated frame, including geometry rebuilds",
+            )
+        };
+        ui.weak(format!(
+            "{width}×{height} · {milliseconds:.1} ms on the {place}"
+        ))
+        .on_hover_text(hint);
         if milliseconds > 1000.0 / settings.fps.max(1) as f32 {
             ui.colored_label(palette.warning, "Over frame budget")
                 .on_hover_text("Lower depth, line width, resolution or frame rate.");
@@ -1107,7 +1147,40 @@ impl<'a> Panel<'a> {
         });
     }
 
+    fn card(&mut self, ui: &mut egui::Ui) {
+        let card = &mut self.studio.card;
+        if !card.available {
+            ui.weak("Drawn on the processor: this computer has no graphics card to use.");
+            return;
+        }
+        buttons::midi_toggle(
+            ui,
+            "generator.graphics_card",
+            "Generators · Graphics card",
+            &mut card.wanted,
+            |ui, value| {
+                ui.checkbox(value, "Draw on the graphics card")
+                    .on_hover_text(
+                        "For all decks, on this computer. Off, the processor draws: slower, but \
+                         it leaves the graphics card to video and effects.",
+                    )
+            },
+        );
+        if let Some(problem) = card.failures[self.deck.index()]
+            .as_ref()
+            .filter(|_| card.wanted && !self.stats.graphics_card)
+        {
+            ui.colored_label(
+                self.palette.warning,
+                "The graphics card could not draw this deck, so the processor does. Switch off \
+                 and on to try again.",
+            )
+            .on_hover_text(problem);
+        }
+    }
+
     fn output(&mut self, ui: &mut egui::Ui) {
+        self.card(ui);
         if self.show_mode {
             ui.weak("Resolution, frame rate and reset are locked in Show Mode.");
             return;

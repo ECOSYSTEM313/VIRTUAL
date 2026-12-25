@@ -1,33 +1,25 @@
-//! CPU line rasterizer and the per-deck generator runtime.
+//! The per-deck generator runtime: settings, sound and time in, one
+//! described [`Picture`] per frame out.
 //!
-//! Segments are projected through an orbiting camera and splatted
-//! additively (bilinear, sub-pixel) into a float accumulation buffer; fields
-//! are added to the same buffer. It is then mirrored, given its glow and
-//! tone-mapped to straight-alpha RGBA8 — the same frame format the deck
-//! decoders produce, so generated decks reuse upload, effects, blending,
-//! freeze and recording unchanged.
+//! [`Generator::render`] also draws it on the processor, as straight-alpha
+//! RGBA8. [`Generator::render_with`] leaves the drawing to another painter.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Instant;
 
 use crate::field::{Field, FieldFrame};
-use crate::finish::Finish;
 use crate::geometry::{
     AudioBands, Geometry, GeometryParams, Palette, echo_copies, finish as finish_geometry, generate,
 };
 use crate::math::{Mat3, Vec3};
 use crate::modulate::{GeneratorInput, modulated, snap_to_tempo};
 use crate::motion::{Motion, SceneFrame, View, view};
-use crate::parallel;
+use crate::painter::Painter;
+use crate::picture::{Camera, Drawing, Lines, PALETTE_ENTRIES, Painted, Picture, Trace};
 use crate::settings::GeneratorSettings;
 
-/// Camera distance in fitted-radius units for the perspective divide.
-const CAMERA_DISTANCE: f32 = 2.6;
 /// Fraction of half the shortest frame dimension the fitted bounding sphere fills.
 const FIT_FRACTION: f32 = 0.9;
-const PALETTE_ENTRIES: usize = 256;
-/// Per-line sample cap so a degenerate projection can't stall a frame.
-const MAX_STEPS_PER_LINE: f32 = 8192.0;
 
 /// Geometry-affecting inputs, quantised so tiny control/LFO jitter doesn't
 /// regenerate on every frame.
@@ -108,14 +100,8 @@ pub struct GeneratorStats {
     pub render_micros: u32,
     /// Grid a field was computed on; zero for everything drawn with lines.
     pub grid: [u16; 2],
-}
-
-/// A projected line, ready to be drawn by any thread.
-#[derive(Clone, Copy)]
-struct Stroke {
-    from: [f32; 2],
-    to: [f32; 2],
-    color: [f32; 3],
+    /// Drawn on the graphics card rather than the processor.
+    pub graphics_card: bool,
 }
 
 pub struct Generator {
@@ -123,11 +109,12 @@ pub struct Generator {
     geometry: Geometry,
     key: Option<GeometryKey>,
     motion: Motion,
+    revision: u64,
     field: Field,
-    finish: Finish,
-    strokes: Vec<Stroke>,
+    painter: Painter,
+    /// The next picture has nothing to build on.
+    fresh: bool,
     last_beat: Option<f64>,
-    accumulation: Vec<[f32; 3]>,
     fit_center: Vec3,
     fit_radius: f32,
     yaw: f32,
@@ -141,18 +128,16 @@ pub struct Generator {
 
 impl Generator {
     pub fn new(settings: GeneratorSettings) -> Self {
-        let settings = settings.sanitized();
-        let [width, height] = settings.resolution;
         Self {
-            settings,
+            settings: settings.sanitized(),
             geometry: Geometry::default(),
             key: None,
             motion: Motion::default(),
+            revision: 0,
             field: Field::default(),
-            finish: Finish::default(),
-            strokes: Vec::new(),
+            painter: Painter::default(),
+            fresh: true,
             last_beat: None,
-            accumulation: vec![[0.0; 3]; (width * height) as usize],
             fit_center: Vec3::ZERO,
             fit_radius: 0.0,
             yaw: 0.0,
@@ -174,10 +159,7 @@ impl Generator {
     /// only if a geometry input changed.
     pub fn set_settings(&mut self, settings: GeneratorSettings) {
         let settings = settings.sanitized();
-        if settings.resolution != self.settings.resolution {
-            let [width, height] = settings.resolution;
-            self.accumulation = vec![[0.0; 3]; (width * height) as usize];
-        }
+        self.fresh |= settings.resolution != self.settings.resolution;
         if settings.pattern != self.settings.pattern {
             self.fit_radius = 0.0;
         }
@@ -199,22 +181,42 @@ impl Generator {
         self.stats
     }
 
-    /// Renders one frame at `time` seconds into tightly packed RGBA8 rows.
-    /// Bare [`AudioBands`] do as input where there is no spectrum or tempo.
+    /// Renders one frame at `time` seconds into tightly packed RGBA8 rows, on
+    /// the processor. Bare [`AudioBands`] do as input where there is no
+    /// spectrum or tempo.
     ///
     /// # Panics
     /// If `out` is not exactly `width × height × 4` bytes.
     pub fn render(&mut self, time: f64, input: impl Into<GeneratorInput>, out: &mut [u8]) {
+        let mut painter = std::mem::take(&mut self.painter);
+        self.render_with(time, input, |picture| painter.paint(picture, out));
+        self.painter = painter;
+    }
+
+    /// Starts the picture anew: trails, and fields that grow. For a painter
+    /// that takes over from another one and has none of its memory.
+    pub fn restart_picture(&mut self) {
+        self.fresh = true;
+        self.painter = Painter::default();
+        self.field.restart();
+    }
+
+    /// Works out the frame at `time` seconds and has `paint` draw it. One
+    /// painter has to see every frame, or trails and growing fields suffer.
+    pub fn render_with(
+        &mut self,
+        time: f64,
+        input: impl Into<GeneratorInput>,
+        paint: impl FnOnce(&Picture) -> Painted,
+    ) {
         let input = input.into();
         let [width, height] = self.settings.resolution;
-        assert_eq!(out.len(), (width * height * 4) as usize, "frame size");
         let started = Instant::now();
         let dt = self
             .last_time
             .map_or(0.0, |last| (time - last).clamp(0.0, 0.25) as f32);
         self.last_time = Some(time);
         let settings = modulated(&self.settings, &input);
-        let extent = [width as usize, height as usize];
         let flow_dt = self.animate(&settings, &input, dt);
 
         // A swell on the beat, in size and in light.
@@ -222,21 +224,16 @@ impl Generator {
         let zoom = settings.zoom * (1.0 + pulse * 0.14);
         let brightness = settings.brightness * (1.0 + pulse * 1.1);
 
-        let keep = settings.trails.powf(dt * 60.0);
-        let trails = settings.trails > 0.0;
-        parallel::rows(&mut self.accumulation, extent[0], |_, pixels| {
-            if trails {
-                for channel in pixels.iter_mut().flatten() {
-                    *channel *= keep;
-                }
+        let (keep, exposure) = if settings.trails > 0.0 {
+            let keep = settings.trails.powf(dt * 60.0);
+            let exposure = if dt > 0.0 {
+                (1.0 - keep) / (1.0 - settings.trails)
             } else {
-                pixels.fill([0.0; 3]);
-            }
-        });
-        let exposure = if trails && dt > 0.0 {
-            (1.0 - keep) / (1.0 - settings.trails)
+                1.0
+            };
+            (keep, exposure)
         } else {
-            1.0
+            (0.0, 1.0)
         };
 
         let mut palette = Palette::from_settings(&settings, input.bands, 0.0);
@@ -252,53 +249,60 @@ impl Generator {
                 1.0
             };
 
-        let mut grid = [0, 0];
-        let mut drawn = 0;
-        let mut strokes_cut = false;
-        if settings.pattern.is_field() {
+        let field = self.field.picture(&FieldFrame {
+            settings: &settings,
+            input: &input.scaled(settings.audio_amount),
+            flow_dt,
+            zoom,
+            spin: self.spin,
+            reveal,
+        });
+        let drawing = if let Some(field) = field {
             self.geometry = Geometry::default();
             self.key = None;
-            grid = self
-                .field
-                .draw(
-                    &FieldFrame {
-                        settings: &settings,
-                        input: &input.scaled(settings.audio_amount),
-                        flow_dt,
-                        extent,
-                        zoom,
-                        spin: self.spin,
-                        reveal,
-                        palette: &lut,
-                        exposure,
-                    },
-                    &mut self.accumulation,
-                )
-                .map(|side| side as u16);
+            Drawing::Field(field)
         } else {
             self.shape(&settings, &input, dt, flow_dt);
             let count = self.geometry.segments.len();
-            let revealed = ((count as f32 * reveal).ceil() as usize).min(count);
-            strokes_cut = self.project(&settings, zoom, revealed, |t, echo| {
-                let index = (t.clamp(0.0, 1.0) * (PALETTE_ENTRIES - 1) as f32) as usize;
-                lut[index].map(|channel| channel * exposure * echo)
-            });
-            drawn = self.strokes.len() as u32;
-            self.draw_strokes(settings.line_width);
-        }
-
-        self.finish.run(&settings, extent, &self.accumulation, out);
+            Drawing::Lines(Lines {
+                segments: &self.geometry.segments,
+                revision: self.revision,
+                revealed: ((count as f32 * reveal).ceil() as usize).min(count),
+                camera: self.camera(&settings, zoom),
+                trace: Trace {
+                    length: settings.trace_length,
+                    heads: settings.trace_heads.round().clamp(1.0, 8.0) as u32,
+                    spread: settings.trace_spread,
+                    phase: self.trace_phase,
+                },
+                echoes: std::array::from_fn(|echo| settings.echo_fade.powi(echo as i32)),
+                width: settings.line_width,
+            })
+        };
+        let painted = paint(&Picture {
+            extent: [width, height],
+            fresh: self.fresh,
+            keep,
+            exposure,
+            palette: &lut,
+            drawing,
+            wedges: settings.kaleidoscope.round().max(1.0) as u32,
+            glow: settings.glow,
+            transparent: settings.transparent,
+        });
+        self.fresh = false;
 
         self.stats = GeneratorStats {
             segments: self.geometry.segments.len() as u32,
-            drawn,
+            drawn: painted.drawn,
             requested_depth: self.geometry.requested_depth,
             depth: self.geometry.depth,
-            truncated: self.geometry.truncated || strokes_cut,
+            truncated: self.geometry.truncated || painted.cut,
             planar: self.geometry.dimension != Some(crate::Dimension::Spatial),
             generate_micros: self.stats.generate_micros,
             render_micros: started.elapsed().as_micros().min(u32::MAX as u128) as u32,
-            grid,
+            grid: painted.grid,
+            graphics_card: painted.graphics_card,
         };
     }
 
@@ -380,6 +384,7 @@ impl Generator {
             self.geometry = finish_geometry(&params, segments, params.levels, params.levels, false);
             self.key = None;
         }
+        self.revision += 1;
         self.stats.generate_micros = started.elapsed().as_micros().min(u32::MAX as u128) as u32;
         self.ease_framing(dt);
     }
@@ -397,92 +402,23 @@ impl Generator {
         }
     }
 
-    /// Projects the first `count` segments into `self.strokes`. Returns
-    /// whether some had to be left out.
-    fn project(
-        &mut self,
-        settings: &GeneratorSettings,
-        zoom: f32,
-        count: usize,
-        color: impl Fn(f32, f32) -> [f32; 3],
-    ) -> bool {
+    fn camera(&self, settings: &GeneratorSettings, zoom: f32) -> Camera {
         let [width, height] = settings.resolution;
         let (yaw, roll) = match view(settings.pattern) {
             View::Orbit => (self.yaw, 0.0),
             View::Sway => (self.yaw.sin() * 0.5, 0.0),
             View::Inside => (0.0, self.yaw),
         };
-        let camera = Mat3::rotation_y(yaw)
-            .then(&Mat3::rotation_x(settings.tilt * FRAC_PI_2))
-            .then(&Mat3::rotation_z(self.spin + roll));
-        // Points are normalised by the fitted radius before projection.
-        let pixels_per_unit = zoom * FIT_FRACTION * 0.5 * width.min(height) as f32;
-        let half = [width as f32 * 0.5, height as f32 * 0.5];
-        let inverse_radius = 1.0 / self.fit_radius;
-        let project = |point: Vec3| {
-            let q = camera.transform((point - self.fit_center) * inverse_radius);
-            let divide = CAMERA_DISTANCE / (CAMERA_DISTANCE - q.z).max(0.2);
-            let s = 1.0 + (divide - 1.0) * settings.perspective;
-            let fade = 1.0 - settings.depth_fade * (1.0 - ((q.z + 1.0) * 0.5).clamp(0.0, 1.0));
-            (
-                [
-                    half[0] + q.x * s * pixels_per_unit,
-                    half[1] - q.y * s * pixels_per_unit,
-                ],
-                fade,
-            )
-        };
-        let echoes: [f32; 24] = std::array::from_fn(|echo| settings.echo_fade.powi(echo as i32));
-        let strokes = &mut self.strokes;
-        strokes.clear();
-        let mut cut = false;
-        for segment in &self.geometry.segments[..count] {
-            let light = echoes[(segment.echo as usize).min(23)] * segment.level;
-            let base = color(segment.t, light);
-            trace_intervals(segment.trace, self.trace_phase, settings, |a, b| {
-                if strokes.len() >= crate::MAX_SEGMENTS {
-                    cut = true;
-                    return;
-                }
-                let (from, near) = project(segment.start.lerp(segment.end, a));
-                let (to, far) = project(segment.start.lerp(segment.end, b));
-                let fade = (near + far) * 0.5;
-                strokes.push(Stroke {
-                    from,
-                    to,
-                    color: base.map(|channel| channel * fade),
-                });
-            });
+        Camera {
+            turn: Mat3::rotation_y(yaw)
+                .then(&Mat3::rotation_x(settings.tilt * FRAC_PI_2))
+                .then(&Mat3::rotation_z(self.spin + roll)),
+            center: self.fit_center,
+            inverse_radius: 1.0 / self.fit_radius,
+            pixels_per_unit: zoom * FIT_FRACTION * 0.5 * width.min(height) as f32,
+            perspective: settings.perspective,
+            depth_fade: settings.depth_fade,
         }
-        cut
-    }
-
-    fn draw_strokes(&mut self, line_width: f32) {
-        let [width, height] = self.settings.resolution.map(|side| side as usize);
-        // Few lines are cheaper to draw than to share out.
-        let threads = if self.strokes.len() < 1_500 {
-            1
-        } else {
-            parallel::threads(width * height)
-        };
-        let strokes = &self.strokes;
-        parallel::bands(
-            &mut self.accumulation,
-            width,
-            threads,
-            |first_row, pixels| {
-                let mut canvas = Canvas {
-                    rows: pixels.len() / width,
-                    pixels,
-                    width,
-                    height,
-                    first_row,
-                };
-                for stroke in strokes {
-                    canvas.line(stroke.from, stroke.to, stroke.color, line_width);
-                }
-            },
-        );
     }
 }
 
@@ -490,217 +426,10 @@ fn smooth(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// A band of whole rows of the picture.
-struct Canvas<'a> {
-    pixels: &'a mut [[f32; 3]],
-    width: usize,
-    /// Of the whole picture; the band has only `rows` of it.
-    height: usize,
-    rows: usize,
-    first_row: usize,
-}
-
-impl Canvas<'_> {
-    /// Anti-aliased additive line: samples every pixel step along the line
-    /// (and across it for thick lines) and splats each sample bilinearly.
-    /// The final endpoint is skipped so joined path segments don't double
-    /// up at their joints. Every band takes the same samples, so the picture
-    /// does not depend on how it was divided.
-    fn line(&mut self, from: [f32; 2], to: [f32; 2], color: [f32; 3], width: f32) {
-        let margin = width + 2.0;
-        // Most strokes miss most bands.
-        let top = self.first_row as f32 - margin;
-        let bottom = (self.first_row + self.rows) as f32 + margin;
-        if from[1].max(to[1]) < top || from[1].min(to[1]) > bottom {
-            return;
-        }
-        let Some((x0, y0, x1, y1)) = clip(
-            from[0],
-            from[1],
-            to[0],
-            to[1],
-            -margin,
-            -margin,
-            self.width as f32 + margin,
-            self.height as f32 + margin,
-        ) else {
-            return;
-        };
-        let (dx, dy) = (x1 - x0, y1 - y0);
-        let length = (dx * dx + dy * dy).sqrt();
-        let steps = length.ceil().clamp(1.0, MAX_STEPS_PER_LINE);
-        let (step_x, step_y) = (dx / steps, dy / steps);
-        let across = width.ceil().max(1.0);
-        let spacing = width / across;
-        let (normal_x, normal_y) = if length > f32::EPSILON {
-            (-dy / length, dx / length)
-        } else {
-            (0.0, 0.0)
-        };
-        let color = color.map(|channel| channel * spacing);
-        let first_offset = -(across - 1.0) * 0.5 * spacing;
-        // Only the samples that can reach this band.
-        let (mut first, mut last) = (0, steps as u32);
-        if step_y.abs() > 1e-6 && self.rows < self.height {
-            let (a, b) = ((top - y0) / step_y, (bottom - y0) / step_y);
-            first = (a.min(b).floor().max(0.0) as u32).min(last);
-            last = (a.max(b).ceil().max(0.0) as u32 + 1).min(last);
-        }
-        for lane in 0..across as u32 {
-            let offset = first_offset + lane as f32 * spacing;
-            let (x, y) = (x0 + normal_x * offset, y0 + normal_y * offset);
-            for index in first..last {
-                let along = index as f32;
-                self.splat(x + step_x * along, y + step_y * along, color);
-            }
-        }
-    }
-
-    #[inline]
-    fn splat(&mut self, x: f32, y: f32, color: [f32; 3]) {
-        let (x, y) = (x - 0.5, y - 0.5 - self.first_row as f32);
-        let (fx, fy) = (x.floor(), y.floor());
-        let (tx, ty) = (x - fx, y - fy);
-        let (ix, iy) = (fx as isize, fy as isize);
-        for (dx, dy, weight) in [
-            (0, 0, (1.0 - tx) * (1.0 - ty)),
-            (1, 0, tx * (1.0 - ty)),
-            (0, 1, (1.0 - tx) * ty),
-            (1, 1, tx * ty),
-        ] {
-            let (px, py) = (ix + dx, iy + dy);
-            if px < 0 || py < 0 || px >= self.width as isize || py >= self.rows as isize {
-                continue;
-            }
-            let pixel = &mut self.pixels[py as usize * self.width + px as usize];
-            pixel[0] += color[0] * weight;
-            pixel[1] += color[1] * weight;
-            pixel[2] += color[2] * weight;
-        }
-    }
-}
-
-/// Liang–Barsky clip of a segment to an axis-aligned rectangle.
-#[allow(clippy::too_many_arguments)]
-fn clip(
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    min_x: f32,
-    min_y: f32,
-    max_x: f32,
-    max_y: f32,
-) -> Option<(f32, f32, f32, f32)> {
-    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-        return None;
-    }
-    let (dx, dy) = (x1 - x0, y1 - y0);
-    let (mut enter, mut exit) = (0.0f32, 1.0f32);
-    for (p, q) in [
-        (-dx, x0 - min_x),
-        (dx, max_x - x0),
-        (-dy, y0 - min_y),
-        (dy, max_y - y0),
-    ] {
-        if p == 0.0 {
-            if q < 0.0 {
-                return None;
-            }
-        } else {
-            let r = q / p;
-            if p < 0.0 {
-                enter = enter.max(r);
-            } else {
-                exit = exit.min(r);
-            }
-            if enter > exit {
-                return None;
-            }
-        }
-    }
-    Some((
-        x0 + enter * dx,
-        y0 + enter * dy,
-        x0 + exit * dx,
-        y0 + exit * dy,
-    ))
-}
-
-/// Clip by path distance, preserving partial segments and wrapping tails.
-fn trace_intervals(
-    trace: [f32; 3],
-    phase: f32,
-    settings: &GeneratorSettings,
-    mut draw: impl FnMut(f32, f32),
-) {
-    if settings.trace_length >= 1.0 {
-        draw(0.0, 1.0);
-        return;
-    }
-    if settings.trace_length <= 0.0 {
-        return;
-    }
-    let [start, end, offset] = trace;
-    let span = end - start;
-    if span <= 1e-9 {
-        return;
-    }
-    let heads = settings.trace_heads.round().clamp(1.0, 8.0) as u32;
-    for head in 0..heads {
-        let tip =
-            (phase + offset * settings.trace_spread + head as f32 / heads as f32).rem_euclid(1.0);
-        let tail = tip - settings.trace_length / heads as f32;
-        for shift in [0.0, 1.0] {
-            let a = start.max(tail + shift);
-            let b = end.min(tip + shift);
-            if b > a {
-                draw(
-                    ((a - start) / span).clamp(0.0, 1.0),
-                    ((b - start) / span).clamp(0.0, 1.0),
-                );
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn intervals(trace: [f32; 3], phase: f32, settings: &GeneratorSettings) -> Vec<(f32, f32)> {
-        let mut out = Vec::new();
-        trace_intervals(trace, phase, settings, |a, b| out.push((a, b)));
-        out
-    }
-
-    #[test]
-    fn default_tracing_draws_whole_segments() {
-        let settings = GeneratorSettings::default();
-        assert_eq!(intervals([0.2, 0.4, 0.5], 0.7, &settings), vec![(0.0, 1.0)]);
-    }
-
-    #[test]
-    fn trace_heads_clip_and_wrap_along_the_path() {
-        let settings = GeneratorSettings {
-            trace_length: 0.2,
-            ..GeneratorSettings::default()
-        };
-        // Head at 0.5 lights 0.3–0.5 of the path: half of a 0.4–0.6 segment.
-        let half = intervals([0.4, 0.6, 0.0], 0.5, &settings);
-        assert_eq!(half.len(), 1);
-        assert!(half[0].0 == 0.0 && (half[0].1 - 0.5).abs() < 1e-5);
-        assert!(intervals([0.6, 0.8, 0.0], 0.5, &settings).is_empty());
-        // A head at 0.05 wraps its tail onto 0.85–1.0 of the path.
-        let wrapped = intervals([0.8, 1.0, 0.0], 0.05, &settings);
-        assert_eq!(wrapped.len(), 1);
-        assert!((wrapped[0].0 - 0.25).abs() < 1e-5 && (wrapped[0].1 - 1.0).abs() < 1e-5);
-        let off = GeneratorSettings {
-            trace_length: 0.0,
-            ..settings
-        };
-        assert!(intervals([0.0, 1.0, 0.0], 0.5, &off).is_empty());
-    }
     use crate::RecursivePattern;
 
     fn small(pattern: RecursivePattern) -> GeneratorSettings {
@@ -716,45 +445,6 @@ mod tests {
         let mut out = vec![0; (w * h * 4) as usize];
         generator.render(time, AudioBands::default(), &mut out);
         out
-    }
-
-    #[test]
-    fn dividing_the_picture_does_not_change_it() {
-        let mut generator = Generator::new(small(RecursivePattern::MengerSponge));
-        frame(&mut generator, 0.0);
-        let [width, height] = [160, 90];
-        let paint = |bands: usize, line_width: f32| {
-            let mut pixels = vec![[0.0f32; 3]; width * height];
-            parallel::bands(&mut pixels, width, bands, |first_row, pixels| {
-                let mut canvas = Canvas {
-                    rows: pixels.len() / width,
-                    pixels,
-                    width,
-                    height,
-                    first_row,
-                };
-                for stroke in &generator.strokes {
-                    canvas.line(stroke.from, stroke.to, stroke.color, line_width);
-                }
-            });
-            pixels
-        };
-        for line_width in [0.5, 1.25, 6.0] {
-            let whole = paint(1, line_width);
-            assert!(whole.iter().any(|pixel| pixel[0] > 0.0));
-            for bands in 2..6 {
-                for (a, b) in whole
-                    .iter()
-                    .flatten()
-                    .zip(paint(bands, line_width).iter().flatten())
-                {
-                    assert!(
-                        (a - b).abs() < 1e-2 * a.max(1.0),
-                        "{a} {b} in {bands} bands"
-                    );
-                }
-            }
-        }
     }
 
     #[test]
@@ -835,7 +525,7 @@ mod tests {
             for step in 1..=fps {
                 frame(&mut generator, step as f64 / fps as f64);
             }
-            generator.accumulation
+            generator.painter.accumulation
         };
         let a = run(30);
         let b = run(60);
@@ -926,13 +616,5 @@ mod tests {
         settings.resolution = [64, 64];
         generator.set_settings(settings);
         assert_eq!(frame(&mut generator, 0.0).len(), 64 * 64 * 4);
-    }
-
-    #[test]
-    fn clip_rejects_outside_and_trims_crossing_segments() {
-        assert!(clip(-10.0, -10.0, -5.0, -1.0, 0.0, 0.0, 100.0, 100.0).is_none());
-        let (x0, _, x1, _) = clip(-50.0, 10.0, 150.0, 10.0, 0.0, 0.0, 100.0, 100.0).unwrap();
-        assert_eq!((x0, x1), (0.0, 100.0));
-        assert!(clip(f32::NAN, 0.0, 1.0, 1.0, 0.0, 0.0, 10.0, 10.0).is_none());
     }
 }

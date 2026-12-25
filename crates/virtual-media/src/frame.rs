@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use virtual_core::MediaTime;
 use virtual_hap::DecodedFrame as DecodedHapFrame;
 
+use crate::painter::TextureFrame;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FramePoolStats {
     pub allocations: u64,
@@ -192,6 +194,8 @@ pub struct RgbaFrame {
 pub enum VideoFramePayload {
     BlockCompressed(DecodedHapFrame),
     Rgba8(RgbaFrame),
+    /// Drawn on the graphics card in the first place.
+    Texture(TextureFrame),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

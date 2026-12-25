@@ -78,6 +78,36 @@ cargo run -p virtual-render --example effect_preview -- analog-crt > preview.ppm
 cargo run -p virtual-render --example effect_preview -- kaleidoscope spiral-bloom > spiral.ppm
 ```
 
+## Keying Studio
+
+A deck package that cuts a subject out of its background in one pass. The older
+**Chroma key** package stays as it was for shows that use it.
+
+| Group | Controls |
+|---|---|
+| Key | View, what to remove (a color by chroma, an exact RGB color, dark areas, bright areas), key color, tolerance, softness |
+| Matte | Clear screen and Fill subject push nearly clear or solid areas all the way; Shrink / grow moves the edge; Feather softens it |
+| Spill and edges | Spill removal, Keep brightness, Edge color repair |
+| Garbage matte | Keep only a rectangle or ellipse, with position, size and feather |
+| Holdout | Never key inside a rectangle or ellipse; the garbage matte still wins |
+
+- Colors are compared as the encoded values a color picker shows. The chroma key
+  measures the distance between Rec.709 blue and red differences, so shadows on
+  the screen matter less than its color. The defaults are pure green, tolerance
+  0.12, softness 0.08 and spill 0.8.
+- **Edge color repair** treats an edge pixel as part subject, part screen, and
+  subtracts the screen's part in linear light.
+- Shrink / grow and Feather are in pixels of a 1080-line picture, so a look keeps
+  its shape at other output sizes. While either is in use they take 12 samples
+  per pixel, and 48 more near edges; otherwise none.
+- The screen should fill the frame's sides or top for **Find screen color**.
+  Lights and stands there are fine as long as the screen is the most common
+  color.
+- `crates/virtual-render/tests/keying.rs` holds the same formulas in Rust and
+  compares the shader with them on 14,400 colors in six setups.
+  `cargo test -p virtual-render --test keying -- --ignored` draws a test shot
+  through the looks to `target/keying.ppm`.
+
 ## Direct mixer distortion and fractal faders
 
 The selected deck's **Effects → Geometry / stylize** area includes direct

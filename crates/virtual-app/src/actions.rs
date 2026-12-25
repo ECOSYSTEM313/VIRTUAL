@@ -204,6 +204,10 @@ impl State {
                         self.master_effect_processor.reload_status().to_owned();
                 }
                 ui::UiAction::RefreshEffectRegistry => self.refresh_effect_registry(),
+                ui::UiAction::FindScreenColor(deck) => {
+                    self.ui.screen_color_notes[deck.index()].clear();
+                    self.screen_color_wanted = Some(deck);
+                }
                 ui::UiAction::RefreshDisplays => self.refresh_output_displays(),
                 ui::UiAction::RecoverProject => {
                     if let Some(path) = self.recovery_path.clone() {

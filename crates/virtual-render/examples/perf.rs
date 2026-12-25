@@ -415,6 +415,8 @@ fn generate_frames(source: Source, width: u32, height: u32, deck: usize) -> Deck
         VideoFramePayload::BlockCompressed(frame) => {
             frame.planes.iter().map(|plane| plane.data.len()).sum()
         }
+        // Already on the graphics card: nothing to upload.
+        VideoFramePayload::Texture(_) => 0,
     };
     DeckFrames {
         payloads,

@@ -301,12 +301,9 @@ The patterns on the **Sound** tab need a connected audio input. See
 
 ## Effects
 
-VIRTUAL currently has two distinct effect paths: three built-in groups that
-run independently on every deck inside the fused compositor, and
-manifest-driven packages that run only in the two master slots. A planned
-`deck-v1` package stage will sit between those built-in groups and layer
-blending; it is not operator-selectable yet. See
-[Shader system](SHADER_SYSTEM.md) for that delivery plan.
+Every deck has three groups of built-in effects, then one slot for an effect
+package, before its layer is blended. The two master slots run packages on the
+finished mix. See [Effect packages](EFFECT_PACKAGES.md) for what is supplied.
 
 Open **GPU effects** on a deck. Available controls include:
 
@@ -421,6 +418,23 @@ shape the grouped function, transform, motion and finish controls directly.
 These three packages are available in both master Custom slots and each deck's
 **Algorithmic package** selector. Deck placement runs after that deck's
 built-in effects and before its selected layer blend.
+
+## Key a green screen
+
+1. Put the background on one deck and the subject on a deck above it.
+2. On the subject's deck, open **Effects** and choose **Keying Studio**.
+3. Press **Green screen** or **Blue screen**, then **Find screen color**. It reads
+   the color from the picture's edges, whether or not the deck is on air.
+4. Set **View** to **Key matte**. The subject should be white and the screen
+   black. Raise **Tolerance** until the screen is black, then **Softness** for the
+   edge. **Clear screen** and **Fill subject** remove what is left.
+5. Set **View** back to **Result**. Press **Hair and fine edges** or **Tight edge**
+   to try another edge with the same color.
+6. If the frame shows the studio, set **Keep only** to a rectangle around the
+   subject. If part of the subject disappears, cover it with **Never key**.
+
+A view other than Result also appears on Program. The deck's panel, the status
+bar and the Show check say so until you change it back.
 
 ## Layer transforms
 

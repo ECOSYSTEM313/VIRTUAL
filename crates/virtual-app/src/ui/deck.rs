@@ -28,6 +28,7 @@ pub(super) struct DeckControls<'a> {
     pub(super) mod_sources: [f32; MODULATION_SOURCES],
     pub(super) package: &'a mut DeckPackageSlot,
     pub(super) packages: &'a [EffectDescriptor],
+    pub(super) screen_color_note: &'a str,
     pub(super) generator: virtual_generate::GeneratorStats,
     pub(super) generator_window: &'a mut bool,
 }
@@ -1502,6 +1503,9 @@ fn draw_deck_package_body(
                     }
                 }
             });
+        }
+        if package.id == keying::PACKAGE {
+            keying::draw(ui, id, slot, controls.screen_color_note, palette, actions);
         }
         let package_id = slot.package_id.clone();
         package_parameters(ui, package, |ui, parameter| {

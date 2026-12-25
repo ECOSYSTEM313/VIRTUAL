@@ -52,14 +52,23 @@ impl Gpu {
             .create_surface(target)
             .context("create surface for window")?;
 
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            })
-            .await
-            .context("no GPU adapter supports this surface")?;
+        let options = |software| wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: software,
+        };
+        let adapter = match instance.request_adapter(&options(false)).await {
+            Ok(adapter) => adapter,
+            // Without a graphics card, some systems have a driver that does
+            // its work on the processor. Slow, but the show opens.
+            Err(error) => {
+                log::warn!("no graphics card: {error}; looking for a software driver");
+                instance
+                    .request_adapter(&options(true))
+                    .await
+                    .context("no graphics card or software driver supports this window")?
+            }
+        };
 
         let adapter_info = adapter.get_info();
         let adapter_features = adapter.features();
@@ -137,6 +146,12 @@ impl Gpu {
 
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
         &self.adapter_info
+    }
+
+    /// Whether the "graphics card" is a driver working on the processor.
+    /// Moving work there would gain nothing.
+    pub fn is_software(&self) -> bool {
+        self.adapter_info.device_type == wgpu::DeviceType::Cpu
     }
 
     pub fn supports_bc_textures(&self) -> bool {

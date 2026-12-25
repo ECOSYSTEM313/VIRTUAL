@@ -63,6 +63,7 @@ impl State {
     }
 
     pub(crate) fn update_playback(&mut self, now: Instant) {
+        self.sync_generator_painters();
         for deck in DeckId::ALL {
             let index = deck.index();
             let media_generation = self.mixer.deck(deck).generation;
@@ -121,6 +122,13 @@ impl State {
                         self.camera_status =
                             format!("Deck {} video input disconnected", deck.label());
                     }
+                    DecoderEvent::PainterFailed { message, .. } => {
+                        log::warn!(
+                            "deck {} draws its generator on the processor: {message}",
+                            deck.label()
+                        );
+                        self.ui.generator_studio.card.failures[index] = Some(message);
+                    }
                     DecoderEvent::Loaded { .. }
                     | DecoderEvent::Ended { .. }
                     | DecoderEvent::Error { .. } => {}
@@ -128,6 +136,12 @@ impl State {
             }
 
             let generated = matches!(self.mixer.deck(deck).state, DeckState::Generator(_));
+            // A recording needs the frames in memory; nothing else does.
+            self.decoders[index].set_generator_in_memory(
+                self.camera_recordings[index]
+                    .as_ref()
+                    .is_some_and(|recording| !recording.finalizing),
+            );
             // Leave future movie frames in the bounded worker channel until
             // the scheduler has room. Reading first used to discard one frame
             // per UI tick while full, racing through movies (especially at
@@ -140,7 +154,11 @@ impl State {
                     continue;
                 }
                 if (self.live_configs[index].is_some() || generated)
-                    && let virtual_media::VideoFramePayload::Rgba8(rgba) = &frame.payload
+                    && let virtual_media::VideoFramePayload::Rgba8(rgba)
+                    | virtual_media::VideoFramePayload::Texture(virtual_media::TextureFrame {
+                        pixels: Some(rgba),
+                        ..
+                    }) = &frame.payload
                     && let Some(recording) = &mut self.camera_recordings[index]
                     && !recording.finalizing
                 {
@@ -186,6 +204,30 @@ impl State {
                     Err(error) => log::error!("deck {} upload failed: {error}", deck.label()),
                 }
             }
+        }
+    }
+
+    /// Moves all generators between the graphics card and the processor when
+    /// the operator's choice changes.
+    fn sync_generator_painters(&mut self) {
+        let card = &mut self.ui.generator_studio.card;
+        let wanted = card.wanted && self.generator_canvas.is_some();
+        if wanted == self.generators_on_card {
+            return;
+        }
+        self.generators_on_card = wanted;
+        card.failures = Default::default();
+        let factory = self
+            .generator_canvas
+            .as_ref()
+            .filter(|_| wanted)
+            .map(virtual_render::GeneratorCanvas::factory);
+        log::info!(
+            "generators draw on the {}",
+            if wanted { "graphics card" } else { "processor" }
+        );
+        for decoder in &self.decoders {
+            decoder.set_generator_painter(factory.clone());
         }
     }
 

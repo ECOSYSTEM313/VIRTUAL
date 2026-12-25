@@ -352,9 +352,9 @@ Output Image** in Blender's VIRTUAL Video Stream panel. See
 | `virtual-graph` | Typed node contracts, validation, plan compilation, transient resource scheduling and graph transactions. |
 | `virtual-hap-sys` | Pinned Vidvox HAP C reference source and raw bindings. |
 | `virtual-hap` | Bounded safe HAP decode to GPU-native BC planes. |
-| `virtual-generate` | Procedural pictures (shapes, sound, scenes and fields), their looks and modulators, drawn on the CPU. No GPU or UI. See [generators](docs/GENERATORS.md). |
+| `virtual-generate` | Procedural pictures (shapes, sound, scenes and fields), their looks and modulators, with a processor painter for when the graphics card cannot draw them. No GPU or UI. See [generators](docs/GENERATORS.md). |
 | `virtual-media` | Demux, codec dispatch, frame queues and scheduling. |
-| `virtual-render` | wgpu device, surface, render passes. Knows nothing about winit or egui. |
+| `virtual-render` | wgpu device, surface, render passes, generator drawing. Knows nothing about winit or egui. |
 | `virtual-io` | Versioned project persistence plus bounded native MIDI and audio input adapters. |
 | `virtual-session` | Event-sourced commands, state checkpoints, replay, branches and performance takes. |
 | `virtual-app` | Windowing, UI, wiring. |

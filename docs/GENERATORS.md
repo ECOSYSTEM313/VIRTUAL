@@ -243,19 +243,43 @@ DeckDecoder::update_generator ──► deck worker thread
                                     │ regenerate geometry only when a
                                     │ geometry input changes (quantised)
                                     │ modulators → lines or field
-                                    │ → kaleidoscope → glow → tone map
                                     ▼
-                    RGBA8 frame (pooled lease) ──► scheduler ──► GPU upload
+                                 Picture (what to draw, no pixels yet)
+                    ┌───────────────┴────────────────┐
+                    ▼                                ▼
+             graphics card                       processor
+        lines or field → kaleidoscope       the same steps, into a
+        → trails and glow → tone map        pooled RGBA8 frame
+                    │                                │
+                    ▼                                ▼
+             texture, mixed in place ──► scheduler ──► GPU upload
 ```
 
 - The `virtual-generate` crate contains no GPU, FFmpeg or UI code. `generate()`
   returns renderer-neutral segments, and `Geometry::to_buffers()` packs them
   as 6 position floats and 6 colour floats per segment. `Generator` holds one
-  deck's animation state and its CPU rasterizer.
+  deck's animation state, plans each `Picture` and can draw it on the processor.
+- **Graphics card.** `virtual-render` draws the same `Picture` with
+  `shaders/generator.wgsl`, and the mixer uses the finished texture directly.
+  Both versions share every formula. `cargo test -p virtual-render --test
+  generators` draws every pattern both ways and fails if they drift apart.
+  Shapes are still built on the processor, whichever one draws.
+- **Without a graphics card.** At start VIRTUAL asks for a graphics card, then
+  for a software graphics driver. It needs one of them to open its window. On a
+  software driver, generators are drawn by the processor from the start.
+- **When the card fails.** If a deck's drawing fails, stops answering for two
+  seconds or cannot start, that deck carries on with the processor in the same
+  frame. The generator window says so; turning **Draw on the graphics card** off
+  and on tries again.
+- **Choosing.** **Output → Draw on the graphics card** applies to all decks until
+  VIRTUAL closes and is not saved with the show. Start with
+  `VIRTUAL_GENERATORS=processor` to begin with it off.
+- **Recording** a generator deck reads its picture back from the card, which
+  costs a little time per frame.
 - **Existing shows.** Every new control starts at its neutral value, so a saved
   generator draws the same picture as before.
-- **Threads.** Lines, fields and finishing are split over up to four threads per
-  generator, and never more than half the cores. The picture does not depend on
+- **Threads.** On the processor, lines, fields and finishing are split over up to
+  four threads per generator, and never more than half the cores. The picture does not depend on
   how many are used.
 - **Fields** are computed on a grid at most 640 wide (Reaction Diffusion on a
   coarser one) and enlarged smoothly, so 1080p costs little more than 720p.
@@ -270,20 +294,27 @@ DeckDecoder::update_generator ──► deck worker thread
   Like a camera, it drops frames when the render loop falls behind. Live
   audio and per-frame statistics pass through atomics, so the render thread
   never waits.
-- **Cost.** In a release build at 720p with their starting looks, most patterns
-  take about 3–5 ms per frame and fields about 5–10 ms, with occasional slower
-  frames while the computer is busy. The heaviest shapes at maximum depth take
-  10–20 ms. These are timings of one generator on one Mac, not a guarantee for a
-  four-deck show. Run
-  `cargo run --release -p virtual-generate --example contact_sheet -- sheet.bmp`
-  to render every pattern and look and print timings for the current machine.
+- **Cost.** Measured on one Mac (M3 Pro), 1080p, release build. Other machines
+  will differ:
+
+  | | Graphics card | Processor |
+  |---|---|---|
+  | One generator, per frame | 0.5–1.4 ms | 5–11 ms |
+  | Four generators, per frame each | 1.6–3.9 ms | 9–20 ms |
+  | Whole app, four generators at 60 fps | 0.7 cores | 7.4 cores |
+
+  Measure the current machine with
+  `cargo run --release -p virtual-render --example generators -- 4 card` (or
+  `processor`). `cargo run --release -p virtual-generate --example contact_sheet
+  -- sheet.bmp` renders every pattern and look on the processor.
 
 ## Not yet
 
 - The deck's own LFO routes do not reach generator controls. The generator's
   three modulators do that job inside its window.
 - Modulator settings and saved-look names cannot be set over OSC.
-- Lines and fields are drawn by the processor, not the graphics card.
+- Shapes are built by the processor, so changing the depth of a heavy shape can
+  still cost a few milliseconds there.
 - Seed, resolution and frame rate are not mappable.
 - Generator decks are not included in session-journal crash recovery
   (camera decks aren't either). Project autosave does include them.

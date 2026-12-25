@@ -1575,3 +1575,55 @@ fn native_distortion_faders_are_distinct_and_respect_geometry_bypass() {
         }
     }
 }
+
+/// Bytes drawn on the card must reach the program exactly like the same bytes
+/// uploaded from memory: same colour space, same alpha.
+#[test]
+fn a_generated_texture_mixes_like_the_same_picture_from_memory() {
+    use virtual_generate::{Generator, GeneratorInput, GeneratorSettings};
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let extent = [320, 180];
+    let mut painter = virtual_render::GeneratorCanvas::new(&device, &queue)
+        .painter()
+        .unwrap();
+    let mut pixels = vec![0; 320 * 180 * 4];
+    let mut texture = None;
+    Generator::new(GeneratorSettings {
+        resolution: extent,
+        glow: 1.0,
+        ..Default::default()
+    })
+    .render_with(0.0, GeneratorInput::demo(0.0), |picture| {
+        let (handle, painted) = painter.paint(picture, Some(&mut pixels)).unwrap();
+        texture = Some(handle);
+        painted
+    });
+    let mut mixer = FourDeckCompositor::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+    mixer.set_output_extent(&device, [SIZE, SIZE]);
+    // A generator can follow a clip on a deck, and the other way round.
+    mixer.upload(&device, &queue, 0, &pattern()).unwrap();
+    let clip = render(&device, &queue, &mut mixer, MixerParams::default());
+    let generated = VideoFramePayload::Texture(virtual_media::TextureFrame {
+        extent,
+        texture: texture.unwrap(),
+        pixels: None,
+    });
+    mixer.upload(&device, &queue, 0, &generated).unwrap();
+    let on_card = render(&device, &queue, &mut mixer, MixerParams::default());
+    let from_memory = VideoFramePayload::Rgba8(RgbaFrame {
+        extent,
+        data: pixels.into(),
+    });
+    mixer.upload(&device, &queue, 0, &from_memory).unwrap();
+    let uploaded = render(&device, &queue, &mut mixer, MixerParams::default());
+    assert!(uploaded.chunks_exact(4).any(|pixel| pixel[0] > 0));
+    assert_eq!(on_card, uploaded);
+    mixer.upload(&device, &queue, 0, &pattern()).unwrap();
+    assert_eq!(
+        render(&device, &queue, &mut mixer, MixerParams::default()),
+        clip
+    );
+}

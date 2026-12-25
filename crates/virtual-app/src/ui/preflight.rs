@@ -111,6 +111,11 @@ pub(super) fn checks(
         .map(|device| device.label.as_str())
         .collect();
     let cues = super::cues::problems(state, clips);
+    let stages: Vec<_> = DeckId::ALL
+        .into_iter()
+        .filter(|deck| super::keying::shows_a_stage(&state.deck_packages[deck.index()]))
+        .map(|deck| deck.label())
+        .collect();
     let effects = [
         (state.effect_reload_failed, &state.effect_reload_status),
         (
@@ -199,6 +204,14 @@ pub(super) fn checks(
             "effect package rejected".to_owned(),
             effects,
             Some(Workspace::Setup),
+        ),
+        check(
+            "keying",
+            "Key views",
+            !stages.is_empty(),
+            format!("deck {} shows a key stage", stages.join(", ")),
+            "Set View to Result in the deck's Keying Studio.".to_owned(),
+            Some(Workspace::Performance),
         ),
         check(
             "saved",

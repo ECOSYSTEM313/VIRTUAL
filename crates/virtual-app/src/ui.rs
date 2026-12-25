@@ -15,6 +15,7 @@ mod diagnostics;
 pub(crate) mod drop_targets;
 pub(crate) mod generator;
 mod inspector;
+pub(crate) mod keying;
 mod master_fx;
 mod midi;
 mod midi_manager;
@@ -127,6 +128,8 @@ pub struct UiState {
     pub deck_effect_packages: Vec<EffectDescriptor>,
     pub deck_packages: [DeckPackageSlot; 4],
     pub deck_effect_reload_status: String,
+    /// What became of each deck's last search for a screen color.
+    pub screen_color_notes: [String; 4],
     pub effect_registry_status: String,
     pub effect_registry_errors: usize,
     pub effect_reload_failed: bool,
@@ -257,6 +260,7 @@ impl Default for UiState {
             deck_effect_packages: Vec::new(),
             deck_packages: std::array::from_fn(|_| DeckPackageSlot::default()),
             deck_effect_reload_status: "Deck effect runtime idle".to_owned(),
+            screen_color_notes: Default::default(),
             effect_registry_status: "Effect registry not scanned".to_owned(),
             effect_registry_errors: 0,
             effect_reload_failed: false,
@@ -487,6 +491,8 @@ pub enum UiAction {
     },
     BrowseRelink(ClipAddress),
     Eject(DeckId),
+    /// Key out the color along the edges of a deck's picture.
+    FindScreenColor(DeckId),
     ConnectGenerator {
         deck: DeckId,
         settings: virtual_generate::GeneratorSettings,

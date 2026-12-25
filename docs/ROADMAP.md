@@ -452,6 +452,36 @@ Also not yet implemented:
 - Decoding audio embedded in video files or capture streams for analysis.
   Capture cards' separate audio inputs can already be selected.
 
+## Studio plan: what VIRTUAL has and what is missing
+
+Compared on 2026-12-25 with the "Rust Video Studio" plan and its ten packs.
+The order below is a proposal, not a commitment.
+
+| Pack or area | In VIRTUAL | Missing |
+|---|---|---|
+| 01 Keying | Keying Studio: chroma, exact RGB and brightness keys, matte cleaning, shrink/grow and feather, spill removal, edge color repair, garbage and holdout areas, a view of each stage | Difference key against a clean plate, several key colors, light wrap, drawn mask shapes, matte over time, segmentation and depth |
+| 02 Optical | Bloom, two-pass blur, God Rays, Anamorphic Flare, Gravitational Lens | Lens blur, halation, lens correction |
+| 03 Analog | Analog CRT, Jitter & Noise | A tape (VHS) model |
+| 04 Temporal | Feedback, trails, Video Repeater, Temporal melt, Spectral echo | Delays of many frames, slit-scan, datamosh |
+| 05 Color | Contrast, saturation, hue, levels, gamma | Lift/gamma/gain wheels, curves, LUT files, waveform and vector scopes |
+| 06 Procedural | 38 generators, recursion and cellular packages | Noise and shape nodes that can be combined |
+| 07 Motion | Clip motion with keyframes | Tracking, stabilizing, optical flow |
+| 08 Live | Decks, scenes, cues, MIDI, OSC, sound, projection mapping, NDI | Syphon and Spout |
+| 09 3D and 10 AI | Line-drawn 3D generators only | Models, lights, depth, segmentation |
+| Editing | Tracks, trims, keyframed looks, transitions, movie export | Nested sequences, titles, adjustment layers, multicam, proxies, captions |
+| Engine | Manifests, hot reload, linear-light mixing in 8-bit sRGB targets, a typed graph runtime | 16-bit working pictures and HDR, a node editor, a shader editor in the app |
+
+Proposed order:
+
+1. **Light wrap and difference key.** Light wrap needs the layers below a deck
+   while its key is drawn, and the difference key needs a stored clean plate.
+   Both are changes to the mixer, not only new packages.
+2. **Color pack.** Scopes, lift/gamma/gain and LUT files. It should come with
+   16-bit working pictures, because grading makes 8-bit steps visible.
+3. **Editing.** Adjustment layers and nested sequences, which build on the
+   timeline looks and exporter that exist.
+4. **Node editor** on the graph runtime. Tracking, 3D and AI come after it.
+
 ## Idea backlog
 
 Unscheduled ideas worth keeping. None of these is committed work.
@@ -460,10 +490,9 @@ Unscheduled ideas worth keeping. None of these is committed work.
   path, treated as a live, non-seekable source like a camera. Add a
   stream-URL field beside the video-input controls, use low-latency demuxer
   options, and show the host address to enter in a phone streaming app.
-- **Generators on the graphics card.** They are drawn by the processor today,
-  which limits several heavy ones at 1080p60. MIDI, OSC and the generator's own
-  modulators already reach its controls; the deck's LFO routes do not. See
-  [Generators](GENERATORS.md).
+- **Generator shapes on the graphics card.** The card draws every generator, but
+  the processor still builds the shapes' lines. The deck's LFO routes do not
+  reach generator controls yet either. See [Generators](GENERATORS.md).
 - **Effect packages:**
   - *Slit-scan.* Temporal strips by position or luminance, using the
     history texture.

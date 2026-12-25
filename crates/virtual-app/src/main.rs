@@ -107,6 +107,9 @@ struct State {
     effect_registry_worker: effects::EffectRegistryWorker,
     operator_presenter: ProgramPresenter,
     compositor: FourDeckCompositor,
+    screen_color_finder: virtual_render::ScreenColorFinder,
+    /// The deck whose screen color the operator asked for.
+    screen_color_wanted: Option<DeckId>,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     sequence_export: Option<sequence::TimelineExport>,
@@ -211,6 +214,10 @@ struct State {
     /// Last generator settings forwarded to each deck's worker; the deck UI
     /// edits `DeckState::Generator` in place and playback forwards changes.
     generator_sent: [Option<virtual_generate::GeneratorSettings>; 4],
+    /// `None` without a graphics card worth using.
+    generator_canvas: Option<virtual_render::GeneratorCanvas>,
+    /// Whether the deck workers were last told to use it.
+    generators_on_card: bool,
     audio_inputs: Vec<AudioInputDevice>,
     audio_input: Option<AudioInput>,
     /// Whether the operator wants the audio input connected; saved with the
@@ -623,6 +630,11 @@ impl State {
         } else {
             "no BC textures"
         };
+        let generator_canvas = (!gpu.is_software())
+            .then(|| virtual_render::GeneratorCanvas::new(&gpu.device, &gpu.queue));
+        ui.generator_studio.card.available = generator_canvas.is_some();
+        ui.generator_studio.card.wanted =
+            std::env::var("VIRTUAL_GENERATORS").as_deref() != Ok("processor");
         let project_id = new_project_id();
         let mut performance_runtime = runtime::PerformanceRuntime::new(ui.composition_extent)?;
         if let Err(error) =
@@ -632,6 +644,7 @@ impl State {
         }
         let gpu_info = format!("{} · {:?} · {bc_support}", info.name, info.backend);
 
+        let screen_color_finder = virtual_render::ScreenColorFinder::new(&gpu.device);
         let mut compositor = FourDeckCompositor::new(&gpu.device, &gpu.queue, PROGRAM_FORMAT);
         compositor.set_output_extent(&gpu.device, ui.composition_extent);
         compositor.watch_deck_effect_manifests(
@@ -740,6 +753,8 @@ impl State {
             master_effect_processor,
             effect_registry_worker,
             operator_presenter,
+            screen_color_finder,
+            screen_color_wanted: None,
             compositor,
             egui_state,
             egui_renderer,
@@ -837,6 +852,8 @@ impl State {
             camera_status,
             live_configs: std::array::from_fn(|_| None),
             generator_sent: std::array::from_fn(|_| None),
+            generator_canvas,
+            generators_on_card: false,
             audio_inputs,
             audio_input: None,
             audio_wanted: false,
@@ -859,6 +876,7 @@ impl State {
             self.ui.deck_effect_reload_status =
                 self.compositor.deck_effect_reload_status().to_owned();
         }
+        self.sync_screen_color();
         self.ui.effect_reload_failed = self.master_effect_processor.has_reload_errors();
         self.ui.deck_effect_reload_failed = self.compositor.has_deck_effect_reload_errors();
         self.poll_sequence_export();

@@ -13,8 +13,13 @@
   me**, **Mutate** and **Back**. Looks you keep are saved with the project.
 - Cues can bring in a saved generator look, and **Record cue** now records
   generator decks.
-- Drawing uses several processor cores. Polynomial Contours no longer stalls
-  while its shape changes.
+- The graphics card now draws the generators, with the same picture as before.
+  Four of them at 1080p60 take under one processor core on an M3 Pro, down from
+  more than seven. If the card cannot do it, the processor takes over; you can
+  also choose that under **Output → Draw on the graphics card**.
+- VIRTUAL also starts on a software graphics driver when the computer has no
+  graphics card.
+- Polynomial Contours no longer stalls while its shape changes.
 - Generators in existing projects look as before. A knob mapped to **Pattern**
   now sweeps 38 patterns, so its positions land on different ones: check it
   before a show.
@@ -23,6 +28,20 @@
 - Projects keep format version 10. An older build shows a new pattern as Fractal
   Tree, drops the new settings when it saves, and cannot open a show that has
   MIDI or audio mappings to the new controls.
+
+### Keying (2026-12-25)
+
+- New deck effect **Keying Studio** for green and blue screens and for footage on
+  black or white, with six looks. See the operator guide, **Key a green screen**.
+- **Find screen color** reads the screen's color from the picture.
+- The Show check warns while a deck shows a stage of its key instead of the
+  result.
+- The older **Chroma key** and **Luma key** are unchanged.
+
+### Other changes (2026-12-25)
+
+- Starting VIRTUAL from a terminal with a show file prints whether it opened, and
+  why not.
 
 ### Cues, snapshots and show preparation (2026-12-25)
 

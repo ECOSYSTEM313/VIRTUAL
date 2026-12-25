@@ -3769,6 +3769,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.19",
  "virtual-core",
+ "virtual-generate",
  "virtual-graph",
  "virtual-hap",
  "virtual-media",
