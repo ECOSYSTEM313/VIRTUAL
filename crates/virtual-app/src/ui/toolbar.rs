@@ -40,6 +40,7 @@ pub(super) fn draw_top_bar(
             (Workspace::Performance, "Perform"),
             (Workspace::Session, "Edit"),
             (Workspace::Cues, "Cues"),
+            (Workspace::Nodes, "Nodes"),
             (Workspace::Audio, "Audio"),
             (Workspace::Setup, "Setup"),
         ] {
@@ -301,10 +302,14 @@ fn draw_tempo(
     let compact = ui.ctx().content_rect().width() < 1180.0;
     let bar = metrics.tempo.bar_phase(metrics.now_seconds);
     let beats = metrics.tempo.beats_per_bar().clamp(1, 8);
+    // On the smallest window one lamp stands for the bar.
+    let tiny = ui.ctx().content_rect().width() < 1080.0;
+    let shown = if tiny { 1 } else { beats };
     let (lamps, response) =
-        ui.allocate_exact_size(egui::vec2(beats as f32 * 9.0, 12.0), egui::Sense::hover());
-    for beat in 0..beats {
-        let lit = (bar * f64::from(beats)) as u32 == beat;
+        ui.allocate_exact_size(egui::vec2(shown as f32 * 9.0, 12.0), egui::Sense::hover());
+    let current = (bar * f64::from(beats)) as u32;
+    for beat in 0..shown {
+        let lit = if tiny { current == 0 } else { current == beat };
         ui.painter().circle_filled(
             egui::pos2(lamps.left() + 4.0 + beat as f32 * 9.0, lamps.center().y),
             3.0,
@@ -397,7 +402,7 @@ fn draw_tempo(
         .find(|choice| choice.0 == state.quantization)
         .map_or("Now", |choice| choice.3);
     egui::ComboBox::from_id_salt("launch-quantize")
-        .width(84.0)
+        .width(if tiny { 60.0 } else { 84.0 })
         .selected_text(current)
         .show_ui(ui, |ui| {
             for (choice, key, name, label) in CHOICES {

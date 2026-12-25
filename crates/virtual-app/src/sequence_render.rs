@@ -17,7 +17,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use virtual_core::sequence::{SequenceClip, ShowSequence, track_label};
+use virtual_core::sequence::{
+    ClipKind, SequenceClip, ShowSequence, find_sequence, nesting_problem, track_label,
+};
 use virtual_core::sequence_audio::{MIX_CHANNELS, SequenceMixer, frame_to_sample, limit};
 use virtual_core::sequence_look::Transition;
 use virtual_media::{
@@ -53,19 +55,61 @@ impl Default for RenderLook {
     }
 }
 
+/// Pool asset id to its file and probe.
+pub(crate) type SceneMedia = HashMap<u64, (PathBuf, Option<MovieMetadata>)>;
+
 /// Everything a render needs, detached from the app's live state.
 #[derive(Clone, Default)]
 pub(crate) struct RenderScene {
     pub sequence: ShowSequence,
-    /// Pool asset id to its file and probe.
-    pub media: HashMap<u64, (PathBuf, Option<MovieMetadata>)>,
+    /// The sequences its clips may play.
+    pub others: Arc<Vec<ShowSequence>>,
+    pub media: Arc<SceneMedia>,
     pub look: RenderLook,
 }
 
 impl RenderScene {
+    fn view(&self) -> SceneView<'_> {
+        SceneView {
+            sequence: &self.sequence,
+            others: &self.others,
+            media: &self.media,
+            look: &self.look,
+        }
+    }
+
+    /// The first clip in a frame range that cannot be rendered, if any.
+    pub fn check(&self, from: u64, to: u64) -> Result<(), String> {
+        nesting_problem(&self.sequence, &self.others).map_err(str::to_owned)?;
+        self.view().check(from, to)
+    }
+}
+
+/// How a sequence looks inside another: as it was cut, with nothing the
+/// operator set on the decks. That is applied once, around the whole of it.
+pub(crate) fn nested_look(manifests: Vec<PathBuf>) -> RenderLook {
+    let mut look = RenderLook {
+        manifests,
+        ..Default::default()
+    };
+    look.params.levels = [1.0; 4];
+    look.params.crossfade_gains = [1.0; 2];
+    look
+}
+
+/// A scene, or a sequence nested in one.
+#[derive(Clone, Copy)]
+struct SceneView<'a> {
+    sequence: &'a ShowSequence,
+    others: &'a [ShowSequence],
+    media: &'a SceneMedia,
+    look: &'a RenderLook,
+}
+
+impl<'a> SceneView<'a> {
     /// What a deck shows at a frame: nothing, one clip, or the two clips of
     /// a transition.
-    fn shots(&self, deck: u8, frame: u64) -> Result<Shots<'_>, String> {
+    fn shots(self, deck: u8, frame: u64) -> Result<Shots<'a>, String> {
         let Some(clip) = self.sequence.playable_on_deck(deck, frame) else {
             return Ok(Shots::None);
         };
@@ -85,8 +129,31 @@ impl RenderScene {
 
     /// The source frame a clip shows, or why it cannot be rendered. The frame
     /// may lie past either end of the clip, inside a transition.
-    fn shot<'a>(&'a self, clip: &'a SequenceClip, frame: u64) -> Result<Shot<'a>, String> {
+    fn shot(self, clip: &'a SequenceClip, frame: u64) -> Result<Shot<'a>, String> {
         let fail = |reason: &str| format!("{} · {}: {reason}", track_label(clip.track), clip.name);
+        match clip.kind {
+            ClipKind::Media => {}
+            ClipKind::Adjustment => {
+                return Ok(Shot {
+                    clip,
+                    picture: Picture::Below,
+                });
+            }
+            ClipKind::Sequence(id) => {
+                let sequence = find_sequence(self.others, id)
+                    .ok_or_else(|| fail("its sequence is no longer in the project"))?;
+                let source = clip
+                    .source_frame(frame as i64 - clip.start as i64)
+                    .ok_or_else(|| fail("the transition needs frames from before its start"))?;
+                return Ok(Shot {
+                    clip,
+                    picture: Picture::Sequence {
+                        sequence,
+                        frame: self.sequence.rate().convert(source, sequence.rate()),
+                    },
+                });
+            }
+        }
         let (path, movie) = self
             .media
             .get(&clip.asset)
@@ -121,14 +188,11 @@ impl RenderScene {
             .map_err(|error| fail(&error.to_string()))?;
         Ok(Shot {
             clip,
-            path,
-            movie,
-            time,
+            picture: Picture::File { path, movie, time },
         })
     }
 
-    /// The first clip in a frame range that cannot be rendered, if any.
-    pub fn check(&self, from: u64, to: u64) -> Result<(), String> {
+    fn check(self, from: u64, to: u64) -> Result<(), String> {
         for clip in &self.sequence.clips {
             let Some(deck) = self.sequence.track(clip.track).and_then(|track| track.deck) else {
                 continue;
@@ -161,6 +225,15 @@ impl RenderScene {
                     self.shots(deck, frame)?;
                 }
             }
+            if let Some(nested) = clip.nested().and_then(|id| find_sequence(self.others, id)) {
+                let rate = |frame| self.sequence.rate().convert(frame, nested.rate());
+                Self {
+                    sequence: nested,
+                    ..self
+                }
+                .check(rate(clip.source_in), rate(clip.source_end()).max(1))
+                .map_err(|error| format!("{} · {error}", nested.name))?;
+            }
         }
         Ok(())
     }
@@ -169,9 +242,31 @@ impl RenderScene {
 /// One clip's picture at one frame.
 struct Shot<'a> {
     clip: &'a SequenceClip,
-    path: &'a PathBuf,
-    movie: &'a MovieMetadata,
-    time: virtual_core::MediaTime,
+    picture: Picture<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Picture<'a> {
+    File {
+        path: &'a PathBuf,
+        movie: &'a MovieMetadata,
+        time: virtual_core::MediaTime,
+    },
+    Sequence {
+        sequence: &'a ShowSequence,
+        frame: u64,
+    },
+    /// An adjustment layer: what is beneath it.
+    Below,
+}
+
+/// What one of a deck's pictures holds.
+#[derive(Clone, Copy, PartialEq)]
+enum Held {
+    Asset(u64, virtual_core::MediaTime),
+    /// A nested sequence's picture is only good for the frame it was made for:
+    /// the sequence may have been edited since.
+    Sequence,
 }
 
 enum Shots<'a> {
@@ -196,9 +291,16 @@ pub(crate) struct SequenceRenderer {
     /// Two per deck: a transition reads both of its clips.
     readers: [[SourceFrameReader; 2]; 4],
     /// What each reader's texture holds: asset and frame timestamp.
-    shown: [[Option<(u64, virtual_core::MediaTime)>; 2]; 4],
+    shown: [[Option<Held>; 2]; 4],
     pixels: Vec<u8>,
+    /// A renderer for each sequence nested in this one, with its own
+    /// decoders, so that they read forward undisturbed. Last used last.
+    nested: Vec<(u64, SequenceRenderer)>,
+    nested_look: Arc<RenderLook>,
 }
+
+/// Nested sequences kept open at once.
+const NESTED_RENDERERS: usize = 4;
 
 impl SequenceRenderer {
     pub fn new(extent: [u32; 2], manifests: &[PathBuf]) -> Result<Self, String> {
@@ -217,6 +319,17 @@ impl SequenceRenderer {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .map_err(|error| format!("Could not open the GPU for rendering: {error}"))?;
+        Self::on(device, queue, extent, manifests)
+    }
+
+    /// On a GPU that is already open.
+    fn on(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        extent: [u32; 2],
+        manifests: &[PathBuf],
+    ) -> Result<Self, String> {
+        let [width, height] = extent;
         let mut compositor = FourDeckCompositor::new(&device, &queue, FORMAT);
         compositor.set_output_extent(&device, extent);
         compositor.watch_deck_effect_manifests(manifests.to_vec());
@@ -253,6 +366,8 @@ impl SequenceRenderer {
             readers: Default::default(),
             shown: Default::default(),
             pixels: vec![0; (width * height * 4) as usize],
+            nested: Vec::new(),
+            nested_look: Arc::new(nested_look(manifests.to_vec())),
         })
     }
 
@@ -260,18 +375,25 @@ impl SequenceRenderer {
         self.extent
     }
 
+    /// Close every open file. The GPU stays ready for the next frame.
+    pub fn rest(&mut self) {
+        self.readers = Default::default();
+        self.nested.clear();
+    }
+
     /// Wait for the deck effect packages a look uses to finish compiling.
     fn packages_ready(&mut self, look: &RenderLook) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(5);
-        for slot in &look.packages {
-            if slot.package_id.is_empty() || slot.bypassed {
-                continue;
-            }
-            while !self.compositor.deck_effect_loaded(&slot.package_id) {
+        for id in look
+            .packages
+            .iter()
+            .filter(|slot| slot.active())
+            .flat_map(used_packages)
+        {
+            while !self.compositor.deck_effect_loaded(id) {
                 if Instant::now() > deadline {
                     return Err(format!(
-                        "Deck effect \"{}\" did not load: {}",
-                        slot.package_id,
+                        "Deck effect \"{id}\" did not load: {}",
                         self.compositor.deck_effect_reload_status()
                     ));
                 }
@@ -279,6 +401,8 @@ impl SequenceRenderer {
                 self.compositor.poll_deck_effect_reload();
             }
         }
+        // Clean plates and look-up tables: a render waits, it does not guess.
+        self.compositor.load_effect_files(&look.packages);
         Ok(())
     }
 
@@ -287,6 +411,11 @@ impl SequenceRenderer {
     /// never a silent black frame.
     pub fn render(&mut self, scene: &RenderScene, frame: u64) -> Result<&[u8], String> {
         self.packages_ready(&scene.look)?;
+        self.render_view(scene.view(), frame)?;
+        Ok(&self.pixels)
+    }
+
+    fn render_view(&mut self, scene: SceneView<'_>, frame: u64) -> Result<(), String> {
         let [width, height] = self.extent;
         let mut params = scene.look.params;
         params.time_seconds = scene.sequence.rate().seconds(frame) as f32;
@@ -295,14 +424,18 @@ impl SequenceRenderer {
         let mut crossings = Vec::new();
         for deck in 0..4 {
             params.bypassed[deck] = false;
+            params.adjustments[deck] = false;
             match scene.shots(deck as u8, frame)? {
                 Shots::None => params.bypassed[deck] = true,
                 Shots::One(shot) => {
-                    self.place(deck, 0, &shot)?;
+                    params.adjustments[deck] = shot.clip.is_adjustment();
+                    // Where a nested sequence is empty it shows what is
+                    // beneath it, as a gap would.
+                    params.bypassed[deck] = !self.place(scene, deck, 0, &shot)?;
                     crate::sequence_look::apply(
                         &mut params,
                         deck,
-                        &scene.sequence,
+                        scene.sequence,
                         shot.clip,
                         frame,
                     );
@@ -312,12 +445,12 @@ impl SequenceRenderer {
                     to,
                     transition,
                 } => {
-                    self.place(deck, 0, &from)?;
-                    self.place(deck, 1, &to)?;
+                    self.place(scene, deck, 0, &from)?;
+                    self.place(scene, deck, 1, &to)?;
                     crossings.push(crate::sequence_look::crossing(
                         &params,
                         deck,
-                        &scene.sequence,
+                        scene.sequence,
                         &transition,
                         frame,
                         [0, 1],
@@ -325,23 +458,81 @@ impl SequenceRenderer {
                 }
             }
         }
-        self.compose(params, &scene.look.packages, &crossings)?;
-        Ok(&self.pixels)
+        self.compose(params, &scene.look.packages, &crossings)
     }
 
-    /// Put a clip's source frame in one of a deck's pictures.
-    fn place(&mut self, deck: usize, picture: usize, shot: &Shot<'_>) -> Result<(), String> {
-        let Shot {
-            clip,
-            path,
-            movie,
-            time,
-        } = *shot;
+    /// Render a frame of a sequence nested in this one.
+    fn nested_frame(
+        &mut self,
+        scene: SceneView<'_>,
+        sequence: &ShowSequence,
+        frame: u64,
+    ) -> Result<virtual_media::RgbaFrame, String> {
+        let mut child = match self.nested.iter().position(|(id, _)| *id == sequence.id) {
+            Some(index) => self.nested.remove(index).1,
+            None => {
+                if self.nested.len() >= NESTED_RENDERERS {
+                    self.nested.remove(0);
+                }
+                Self::on(
+                    self.device.clone(),
+                    self.queue.clone(),
+                    self.extent,
+                    &self.nested_look.manifests,
+                )?
+            }
+        };
+        let look = Arc::clone(&self.nested_look);
+        let view = SceneView {
+            sequence,
+            look: &look,
+            ..scene
+        };
+        let result = child
+            .render_view(view, frame)
+            .map_err(|error| format!("{} · {error}", sequence.name))
+            .map(|()| virtual_media::RgbaFrame {
+                extent: child.extent,
+                data: child.pixels.clone().into(),
+            });
+        self.nested.push((sequence.id, child));
+        result
+    }
+
+    /// Put a clip's picture at a frame in one of a deck's pictures. Returns
+    /// whether there is anything to show.
+    fn place(
+        &mut self,
+        scene: SceneView<'_>,
+        deck: usize,
+        picture: usize,
+        shot: &Shot<'_>,
+    ) -> Result<bool, String> {
+        let clip = shot.clip;
+        let (path, movie, time) = match shot.picture {
+            Picture::Below => return Ok(true),
+            Picture::Sequence { sequence, frame } => {
+                let pixels = self.nested_frame(scene, sequence, frame)?;
+                self.compositor
+                    .upload_picture(
+                        &self.device,
+                        &self.queue,
+                        deck,
+                        picture,
+                        &VideoFramePayload::Rgba8(pixels),
+                    )
+                    .map_err(|error| format!("{}: {error}", clip.name))?;
+                self.shown[deck][picture] = Some(Held::Sequence);
+                return Ok(shows_anything(sequence, frame));
+            }
+            Picture::File { path, movie, time } => (path, movie, time),
+        };
         let seek = movie.keyframes.nearest_preceding(time).unwrap_or(time);
         let decoded = self.readers[deck][picture]
             .frame_at(path, time, seek)
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        if self.shown[deck][picture] != Some((clip.asset, decoded.pts)) {
+        let held = Held::Asset(clip.asset, decoded.pts);
+        if self.shown[deck][picture] != Some(held) {
             self.compositor
                 .upload_picture(
                     &self.device,
@@ -351,9 +542,9 @@ impl SequenceRenderer {
                     &VideoFramePayload::Rgba8(decoded.pixels.clone()),
                 )
                 .map_err(|error| format!("{}: {error}", path.display()))?;
-            self.shown[deck][picture] = Some((clip.asset, decoded.pts));
+            self.shown[deck][picture] = Some(held);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Draw the decks as they stand and read the picture back into `pixels`.
@@ -422,6 +613,24 @@ impl SequenceRenderer {
         }
         self.readback.unmap();
         Ok(())
+    }
+}
+
+/// Whether any clip of a sequence shows at a frame.
+pub(crate) fn shows_anything(sequence: &ShowSequence, frame: u64) -> bool {
+    (0..4).any(|deck| sequence.playable_on_deck(deck, frame).is_some())
+}
+
+/// The effect packages a deck's slot runs: its own, or its patch's.
+fn used_packages(slot: &DeckPackageSlot) -> Vec<&str> {
+    match &slot.patch {
+        None => vec![slot.package_id.as_str()],
+        Some(patch) => patch
+            .graph
+            .nodes
+            .iter()
+            .filter_map(|node| node.kind.strip_prefix(virtual_graph::PATCH_EFFECT_PREFIX))
+            .collect(),
     }
 }
 
@@ -503,6 +712,7 @@ pub(crate) fn export_movie(
     let rate = scene.sequence.rate();
     let mut mixer = SequenceMixer::new(
         &scene.sequence,
+        &scene.others,
         EXPORT_AUDIO_RATE,
         frame_to_sample(rate, from, EXPORT_AUDIO_RATE),
     );
@@ -695,6 +905,8 @@ impl crate::State {
                 levels: std::array::from_fn(|index| self.mixer.deck(DeckId::ALL[index]).level),
                 solo: self.ui.solo,
                 bypassed: [false; 4],
+                // On the timeline a clip says so, not the deck.
+                adjustments: [false; 4],
                 buses: std::array::from_fn(|index| match self.mixer.deck(DeckId::ALL[index]).bus {
                     CrossfadeBus::Left => virtual_render::MixerBus::A,
                     CrossfadeBus::Right => virtual_render::MixerBus::B,
@@ -720,16 +932,20 @@ impl crate::State {
         }
     }
 
+    fn scene_media(&self) -> SceneMedia {
+        self.ui
+            .media_pool
+            .assets()
+            .iter()
+            .map(|asset| (asset.id, (asset.path.clone(), asset.movie.clone())))
+            .collect()
+    }
+
     pub(crate) fn render_scene(&self) -> RenderScene {
         RenderScene {
             sequence: self.ui.sequence.clone(),
-            media: self
-                .ui
-                .media_pool
-                .assets()
-                .iter()
-                .map(|asset| (asset.id, (asset.path.clone(), asset.movie.clone())))
-                .collect(),
+            others: Arc::new(self.ui.other_sequences()),
+            media: Arc::new(self.scene_media()),
             look: self.render_look(),
         }
     }
@@ -782,6 +998,11 @@ impl crate::State {
             match frame.result {
                 Ok(pixels) => {
                     self.ui.sequence_preview.error = None;
+                    self.ui.scopes.show_preview(crate::ui::scopes::Sample::new(
+                        &pixels,
+                        frame.extent,
+                        frame.extent[0] as usize * 4,
+                    ));
                     self.ui.sequence_preview.texture =
                         Some(self.egui_state.egui_ctx().load_texture(
                             "sequence-preview",
@@ -919,6 +1140,7 @@ mod tests {
             track,
             asset,
             legacy_slot: None,
+            kind: Default::default(),
             name: format!("clip {id}"),
             start,
             duration,
@@ -958,7 +1180,8 @@ mod tests {
                 ],
                 ..Default::default()
             },
-            media: [(1, (a, Some(a_probe))), (2, (b, Some(b_probe)))].into(),
+            others: Default::default(),
+            media: Arc::new([(1, (a, Some(a_probe))), (2, (b, Some(b_probe)))].into()),
             look,
         }
     }
@@ -1058,7 +1281,7 @@ mod tests {
         // Media that cannot be shown is an error naming the clip, in the
         // preflight and in the render, not a black frame.
         let mut broken = scene.clone();
-        broken.media.get_mut(&2).unwrap().0 = PathBuf::new();
+        Arc::make_mut(&mut broken.media).get_mut(&2).unwrap().0 = PathBuf::new();
         assert!(broken.check(0, 45).unwrap_err().contains("clip 2"));
         assert!(
             broken.check(3, 9).is_ok(),
@@ -1070,7 +1293,7 @@ mod tests {
                 .unwrap_err()
                 .contains("offline")
         );
-        broken.media.remove(&2);
+        Arc::make_mut(&mut broken.media).remove(&2);
         assert!(
             renderer
                 .render(&broken, 12)
@@ -1467,7 +1690,7 @@ mod tests {
             .status()
             .expect("FFmpeg CLI is a build prerequisite");
         assert!(status.success());
-        scene.media.insert(3, (wav, None));
+        Arc::make_mut(&mut scene.media).insert(3, (wav, None));
         scene
             .sequence
             .clips
@@ -1569,7 +1792,7 @@ mod tests {
                 .is_err()
         );
         // Missing media stops the export before anything is written.
-        scene.media.get_mut(&1).unwrap().0 = dir.join("gone.mkv");
+        Arc::make_mut(&mut scene.media).get_mut(&1).unwrap().0 = dir.join("gone.mkv");
         let (result, _) = {
             let progress = AtomicU64::new(0);
             (
@@ -1678,6 +1901,196 @@ mod tests {
                 &preview.result.unwrap()[centre..],
                 colour(source, tag),
                 "preview",
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nested_sequences_show_the_frames_inside_them_at_their_own_rate() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let dir = scratch("nested");
+        let inner = scene(&dir);
+        let centre = ((24 * 64 + 32) * 4) as usize;
+        // The inner sequence, from its frame 5, over a clip of the outer one
+        // that shows where the inner one is empty.
+        let mut nest = clip(1, 1, 0, 10, 45, 5);
+        nest.kind = ClipKind::Sequence(7);
+        let mut scene = inner.clone();
+        scene.sequence = ShowSequence {
+            clips: vec![nest, clip(2, 0, 1, 40, 10, 0)],
+            ..Default::default()
+        };
+        let mut child = inner.sequence.clone();
+        child.id = 7;
+        scene.others = Arc::new(vec![child.clone()]);
+        scene.check(0, 55).unwrap();
+        for frame in [10, 14, 16, 30, 41, 46, 47, 12, 53] {
+            let pixels = renderer.render(&scene, frame).unwrap();
+            let inside = frame - 10 + 5;
+            let want = expected(inside)
+                .or((40..50).contains(&frame).then(|| (frame - 40, 64)))
+                .map_or([0, 0, 0, 255], |(source, tag)| colour(source, tag));
+            near(&pixels[centre..], want, &format!("frame {frame}"));
+        }
+        // An edit inside shows at once, and the look of the outer clip
+        // applies around the whole of it.
+        child.clips[0].source_in = 12;
+        child.clips.pop();
+        scene.others = Arc::new(vec![child.clone()]);
+        near(
+            &renderer.render(&scene, 11).unwrap()[centre..],
+            colour(18, 64),
+            "edited inside",
+        );
+        scene.sequence.clips[0].look.set(LookParam::Opacity, 0, 0.0);
+        near(
+            &renderer.render(&scene, 11).unwrap()[centre..],
+            [0, 0, 0, 255],
+            "faded out as one",
+        );
+        scene.sequence.clips[0].look = Default::default();
+        // At another rate it runs by time, not by frame number.
+        let mut slow = child.clone();
+        slow.fps = 60;
+        slow.clips = vec![clip(1, 0, 1, 0, 40, 0)];
+        scene.others = Arc::new(vec![slow]);
+        scene.sequence.clips[0].source_in = 0;
+        // Outer frame 12 is a fifteenth of a second in: inner frame 4, which
+        // is source frame 2 of a 30 fps file.
+        near(
+            &renderer.render(&scene, 12).unwrap()[centre..],
+            colour(2, 64),
+            "60 inside 30",
+        );
+        // What is wrong inside is reported from outside, with both names.
+        let mut broken = child.clone();
+        broken.name = "Opener".into();
+        broken.clips[1].source_in = 29;
+        scene.others = Arc::new(vec![broken]);
+        let error = scene.check(0, 55).unwrap_err();
+        assert!(
+            error.contains("Opener") && error.contains("shorter"),
+            "{error}"
+        );
+        scene.others = Default::default();
+        assert!(scene.check(0, 55).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_adjustment_layer_treats_the_tracks_beneath_it_and_only_them() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let dir = scratch("adjust");
+        let mut scene = scene(&dir);
+        let pixel = |x: usize, y: usize| (y * 64 + x) * 4;
+        let mut layer = clip(9, 1, 0, 5, 10, 0);
+        layer.kind = ClipKind::Adjustment;
+        layer.look.set(LookParam::Saturation, 0, 0.0);
+        scene.sequence.clips.push(layer);
+        scene.check(0, 45).unwrap();
+        let plain = renderer.render(&scene, 4).unwrap()[pixel(32, 24)..][..3].to_vec();
+        near(&plain, colour(9, 64), "before it starts");
+        let grey = renderer.render(&scene, 7).unwrap()[pixel(32, 24)..][..3].to_vec();
+        assert!(
+            grey.iter().all(|c| c.abs_diff(grey[0]) <= 2) && grey[0] > 60,
+            "{grey:?} is not grey"
+        );
+        // Its fade is how strongly it acts, and its place is where.
+        let layer = scene.sequence.clips.last_mut().unwrap();
+        layer.look.set(LookParam::CropLeft, 0, 0.5);
+        let pixels = renderer.render(&scene, 7).unwrap();
+        near(&pixels[pixel(8, 24)..], colour(12, 64), "outside the area");
+        let inside = &pixels[pixel(56, 24)..][..3];
+        assert!(inside.iter().all(|c| c.abs_diff(inside[0]) <= 2));
+        let layer = scene.sequence.clips.last_mut().unwrap();
+        layer.look.set(LookParam::Opacity, 0, 0.0);
+        near(
+            &renderer.render(&scene, 7).unwrap()[pixel(56, 24)..],
+            colour(12, 64),
+            "at no strength",
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_nested_sequence_and_an_adjustment_layer_are_in_the_movie_with_their_sound() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let dir = scratch("nested-export");
+        let inner = scene(&dir);
+        let wav = dir.join("ramp.wav");
+        let ffmpeg = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+            .args(["-i", "aevalsrc=exprs=t/4|0.25:sample_rate=48000:duration=3"])
+            .args(["-c:a", "pcm_f32le"])
+            .arg(&wav)
+            .status()
+            .expect("FFmpeg CLI is a build prerequisite");
+        assert!(ffmpeg.success());
+        let mut scene = inner.clone();
+        Arc::make_mut(&mut scene.media).insert(3, (wav, None));
+        let mut child = inner.sequence.clone();
+        child.id = 7;
+        // Sound inside starts at its own frame 5, six frames into the file.
+        child.clips.push(clip(8, AUDIO_TRACK_BASE, 3, 5, 30, 6));
+        let mut nest = clip(1, 0, 0, 4, 20, 0);
+        nest.kind = ClipKind::Sequence(7);
+        // The nested sequence is heard through its clip on an audio track.
+        let mut sound = clip(3, AUDIO_TRACK_BASE, 0, 4, 20, 0);
+        sound.kind = ClipKind::Sequence(7);
+        let mut layer = clip(2, 1, 0, 12, 12, 0);
+        layer.kind = ClipKind::Adjustment;
+        layer.look.set(LookParam::Saturation, 0, 0.0);
+        scene.sequence = ShowSequence {
+            clips: vec![nest, layer, sound],
+            ..Default::default()
+        };
+        scene.others = Arc::new(vec![child]);
+        let out = dir.join("show.mkv");
+        let report = export_movie(
+            &MovieRequest {
+                scene: scene.clone(),
+                path: out.clone(),
+                preset: MoviePreset::Lossless,
+                extent: EXTENT,
+                range: (0, 24),
+            },
+            &AtomicU64::new(0),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(report.contains("24 frame(s) · with audio"), "{report}");
+        let mut reader = SourceFrameReader::default();
+        for frame in 0..24_u64 {
+            let preview = renderer.render(&scene, frame).unwrap().to_vec();
+            let time = MediaTime::new(frame as i64, 30).unwrap();
+            let decoded = reader.frame_at(&out, time, time).unwrap();
+            let same = decoded
+                .pixels
+                .data
+                .chunks_exact(4)
+                .zip(preview.chunks_exact(4))
+                .all(|(exported, previewed)| exported[..3] == previewed[..3]);
+            assert!(same, "frame {frame} differs from the preview");
+        }
+        // Outer frame 9 is inner frame 5, so sound starts at sample 14 400.
+        let mut audio = virtual_media::AudioFileDecoder::open(&out, 48_000).unwrap();
+        let mut block = vec![0.0; 38_400 * 2];
+        audio.read(0, &mut block).unwrap();
+        assert_eq!(block[14_399 * 2], 0.0);
+        for sample in [14_400_usize, 14_401, 38_399] {
+            let source = (sample - 14_400 + 9_600) as f32;
+            let want = source / 48_000.0 / 4.0;
+            let got = block[sample * 2];
+            assert!(
+                (got - want).abs() < 1.0e-4,
+                "sample {sample}: {got}, not {want}"
             );
         }
         let _ = std::fs::remove_dir_all(dir);

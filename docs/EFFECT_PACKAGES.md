@@ -85,11 +85,13 @@ A deck package that cuts a subject out of its background in one pass. The older
 
 | Group | Controls |
 |---|---|
-| Key | View, what to remove (a color by chroma, an exact RGB color, dark areas, bright areas), key color, tolerance, softness |
+| Key | View, what to remove (a color by chroma, an exact RGB color, dark areas, bright areas, the clean plate), key color, tolerance, softness |
 | Matte | Clear screen and Fill subject push nearly clear or solid areas all the way; Shrink / grow moves the edge; Feather softens it |
 | Spill and edges | Spill removal, Keep brightness, Edge color repair |
 | Garbage matte | Keep only a rectangle or ellipse, with position, size and feather |
 | Holdout | Never key inside a rectangle or ellipse; the garbage matte still wins |
+| Clean plate | A picture of the empty shot, and Ignore shadows |
+| Light wrap | How much light from the layers beneath reaches over the edge, and how far |
 
 - Colors are compared as the encoded values a color picker shows. The chroma key
   measures the distance between Rec.709 blue and red differences, so shadows on
@@ -100,6 +102,11 @@ A deck package that cuts a subject out of its background in one pass. The older
 - Shrink / grow and Feather are in pixels of a 1080-line picture, so a look keeps
   its shape at other output sizes. While either is in use they take 12 samples
   per pixel, and 48 more near edges; otherwise none.
+- **The clean plate** key measures how far each pixel is from the plate at the
+  same place. Without a plate it leaves the picture as it is.
+- **Light wrap** reads the layers beneath the deck, which costs a pass of its own
+  while it is above zero. Its width is also in pixels of a 1080-line picture. A
+  master slot has nothing beneath it, so it does nothing there.
 - The screen should fill the frame's sides or top for **Find screen color**.
   Lights and stands there are fine as long as the screen is the most common
   color.
@@ -107,6 +114,22 @@ A deck package that cuts a subject out of its background in one pass. The older
   compares the shader with them on 14,400 colors in six setups.
   `cargo test -p virtual-render --test keying -- --ignored` draws a test shot
   through the looks to `target/keying.ppm`.
+
+## Color Studio
+
+A grade in one pass, for a deck or a master slot.
+
+| Group | Controls |
+|---|---|
+| Basics | Exposure in stops, temperature, tint, contrast and its pivot, saturation, vibrance, shadows, highlights |
+| Lift, Gamma, Gain | A color wheel and a level each |
+| Look | Hue, LUT amount |
+
+- The lookup table is applied last, on the encoded picture, which is what most
+  `.cube` files expect. It reads 3D tables up to 129 points, 1D tables up to
+  65,536, and their input ranges. Log footage needs a table made for it.
+- `crates/virtual-render/tests/deck_chain.rs` holds the same formulas in Rust
+  and compares the shader with them.
 
 ## Direct mixer distortion and fractal faders
 
@@ -252,6 +275,9 @@ ID. Unlisted controls retain their current value, which makes a preset useful
 as either a complete look or a focused transform. The GUI also provides a
 reset button that restores every manifest default.
 
+A package-level `wheels` list draws color wheels. Each entry has a `label` and
+names four sliders by ID: `red`, `green`, `blue` and `level`.
+
 `master_effect` registers a selectable custom master-slot effect. `passes` may
 contain one or two fragment entry points. When omitted, the legacy
 `fragment_entry` declares a one-pass effect.
@@ -360,6 +386,28 @@ retains history without evolving it.
 
 One full-resolution RGBA8-sRGB history texture is reserved for each master
 slot, so package selection cannot change memory use during a performance.
+`deck-v1` packages can ask for three other things, in any combination:
+
+```json
+"resources": {
+  "layers_below": {"while": "wrap"},
+  "picture": {"label": "Clean plate", "description": "The shot without its subject."},
+  "lut": {"label": "Lookup table"}
+}
+```
+
+| Resource | Binding | WGSL resource | Contents |
+|---|---|---|---|
+| `layers_below` | 6 | `texture_2d<f32>` | What the audience sees under the deck. With `while`, its pass is skipped while that parameter is zero. |
+| `picture` | 7 | `texture_2d<f32>` | A still the operator chooses |
+| `lut` | 8 | `texture_3d<f32>` | A `.cube` file the operator chooses |
+
+VIRTUAL draws the file choosers, loads the files in the background and reloads
+them when they change on disk. The `resources` field at the end of the uniform
+says what is really bound: bit 0 for the layers, bit 1 for the picture and bit
+2 for the table. Return a sensible result without them. In a master slot the
+files work and the layers are never there.
+
 Packages cannot request arbitrary auxiliary texture counts, formats or sizes.
 
 ## Per-deck and package-graph roadmap
@@ -415,10 +463,11 @@ passes are unsupported. Its append-only uniform tail follows `history_valid`:
     deck_index: u32,
     source_extent: vec2<u32>,
     composition_extent: vec2<u32>,
+    resources: u32,
 ```
 
 The complete uniform allocation is 208 bytes. These fields begin at offsets
-180, 184 and 192 bytes respectively. Older dual-placement shaders may declare
+180, 184, 192 and 200 bytes respectively. Older dual-placement shaders may declare
 only the original `master-v1` prefix.
 
 Shared WGSL imports arrive later through a versioned, allow-listed module

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use virtual_render::{
     EffectParameterValue, MasterEffectChain, MasterEffectKind, MasterEffectProcessor,
-    MasterEffectSlot, PROGRAM_FORMAT, PresentationOptions, ProgramPresenter, ProgramTarget,
-    load_effect_package,
+    MasterEffectSlot, PROGRAM_FORMAT, PresentationOptions, ProgramPresenter, ProgramTap,
+    ProgramTarget, load_effect_package,
 };
 
 const SIZE: u32 = 64;
@@ -169,7 +169,7 @@ fn separable_master_blur_runs_through_bounded_ping_pong_targets() {
         return;
     };
     let program = ProgramTarget::new(&device, [SIZE, SIZE]);
-    let mut processor = MasterEffectProcessor::new(&device, &program);
+    let mut processor = MasterEffectProcessor::new(&device, &queue, &program);
     let presenter = ProgramPresenter::new(&device, &program, PROGRAM_FORMAT);
     let output = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("master-blur-test-output"),
@@ -278,7 +278,7 @@ fn feedback_uses_previous_final_frame_and_reset_discards_history() {
         return;
     };
     let program = ProgramTarget::new(&device, [SIZE, SIZE]);
-    let mut processor = MasterEffectProcessor::new(&device, &program);
+    let mut processor = MasterEffectProcessor::new(&device, &queue, &program);
     let presenter = ProgramPresenter::new(&device, &program, PROGRAM_FORMAT);
     let feedback = MasterEffectChain {
         slots: [
@@ -361,7 +361,7 @@ fn rejected_effect_reload_preserves_the_last_good_pipeline() {
 
     let program = ProgramTarget::new(&device, [SIZE, SIZE]);
     let presenter = ProgramPresenter::new(&device, &program, PROGRAM_FORMAT);
-    let mut processor = MasterEffectProcessor::new(&device, &program);
+    let mut processor = MasterEffectProcessor::new(&device, &queue, &program);
     processor.watch_effect_manifest(manifest_path.clone());
     let deadline = Instant::now() + Duration::from_secs(2);
     while !processor.custom_effect_loaded("chromatic-split") && Instant::now() < deadline {
@@ -444,7 +444,7 @@ fn targeted_v2_master_effect_compiles_and_runs_through_the_master_slot() {
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let program = ProgramTarget::new(&device, [SIZE, SIZE]);
     let presenter = ProgramPresenter::new(&device, &program, PROGRAM_FORMAT);
-    let mut processor = MasterEffectProcessor::new(&device, &program);
+    let mut processor = MasterEffectProcessor::new(&device, &queue, &program);
     processor.watch_effect_manifest(manifest_path);
     let deadline = Instant::now() + Duration::from_secs(2);
     while !processor.custom_effect_loaded("chromatic-split") && Instant::now() < deadline {
@@ -496,7 +496,7 @@ fn targeted_v2_master_effect_compiles_and_runs_through_the_master_slot() {
 
 #[test]
 fn valid_target_change_retires_the_old_master_pipeline() {
-    let Some((device, _queue)) = device() else {
+    let Some((device, queue)) = device() else {
         eprintln!("no GPU adapter; skipping");
         return;
     };
@@ -522,7 +522,7 @@ fn valid_target_change_retires_the_old_master_pipeline() {
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 
     let program = ProgramTarget::new(&device, [SIZE, SIZE]);
-    let mut processor = MasterEffectProcessor::new(&device, &program);
+    let mut processor = MasterEffectProcessor::new(&device, &queue, &program);
     processor.watch_effect_manifest(manifest_path.clone());
     let deadline = Instant::now() + Duration::from_secs(2);
     while !processor.custom_effect_loaded("chromatic-split") && Instant::now() < deadline {
@@ -560,7 +560,7 @@ fn valid_target_change_retires_the_old_master_pipeline() {
 
 #[test]
 fn valid_role_change_retires_the_old_selectable_pipeline() {
-    let Some((device, _queue)) = device() else {
+    let Some((device, queue)) = device() else {
         eprintln!("no GPU adapter; skipping");
         return;
     };
@@ -586,7 +586,7 @@ fn valid_role_change_retires_the_old_selectable_pipeline() {
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 
     let program = ProgramTarget::new(&device, [SIZE, SIZE]);
-    let mut processor = MasterEffectProcessor::new(&device, &program);
+    let mut processor = MasterEffectProcessor::new(&device, &queue, &program);
     processor.watch_effect_manifest(manifest_path.clone());
     let deadline = Instant::now() + Duration::from_secs(2);
     while !processor.custom_effect_loaded("chromatic-split") && Instant::now() < deadline {
@@ -652,7 +652,7 @@ fn bundled_algorithmic_effects_compile_and_render_through_the_master_slot() {
         .collect();
     let program = ProgramTarget::new(&device, [SIZE, SIZE]);
     let presenter = ProgramPresenter::new(&device, &program, PROGRAM_FORMAT);
-    let mut processor = MasterEffectProcessor::new(&device, &program);
+    let mut processor = MasterEffectProcessor::new(&device, &queue, &program);
     processor.watch_effect_manifests(manifest_paths.clone());
     let deadline = Instant::now() + Duration::from_secs(4);
     while packages
@@ -772,7 +772,7 @@ fn registered_multipass_effect_compiles_as_one_atomic_pipeline_set() {
         .join("../../effects/spectral-echo/effect.json");
     let program = ProgramTarget::new(&device, [SIZE, SIZE]);
     let presenter = ProgramPresenter::new(&device, &program, PROGRAM_FORMAT);
-    let mut processor = MasterEffectProcessor::new(&device, &program);
+    let mut processor = MasterEffectProcessor::new(&device, &queue, &program);
     processor.watch_effect_manifest(manifest_path);
     let deadline = Instant::now() + Duration::from_secs(2);
     while processor.custom_effect_pass_count("spectral-echo") != Some(2)
@@ -834,7 +834,7 @@ fn custom_history_seeds_blends_and_resets_deterministically() {
         .join("../../effects/temporal-melt/effect.json");
     let program = ProgramTarget::new(&device, [SIZE, SIZE]);
     let presenter = ProgramPresenter::new(&device, &program, PROGRAM_FORMAT);
-    let mut processor = MasterEffectProcessor::new(&device, &program);
+    let mut processor = MasterEffectProcessor::new(&device, &queue, &program);
     processor.watch_effect_manifest(manifest_path);
     let deadline = Instant::now() + Duration::from_secs(2);
     while !processor.custom_effect_loaded("temporal-melt") && Instant::now() < deadline {
@@ -1023,7 +1023,7 @@ fn new_master_packages_render_and_preserve_dry_identity() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../effects");
     let program = ProgramTarget::new(&device, [SIZE, SIZE]);
     let presenter = ProgramPresenter::new(&device, &program, PROGRAM_FORMAT);
-    let mut processor = MasterEffectProcessor::new(&device, &program);
+    let mut processor = MasterEffectProcessor::new(&device, &queue, &program);
     processor.watch_effect_manifests(
         ids.iter()
             .map(|id| root.join(id).join("effect.json"))
@@ -1185,7 +1185,7 @@ fn repeater_retains_previous_signal_and_transition_endpoints_are_exact() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../effects");
     let program = ProgramTarget::new(&device, [SIZE, SIZE]);
     let presenter = ProgramPresenter::new(&device, &program, PROGRAM_FORMAT);
-    let mut processor = MasterEffectProcessor::new(&device, &program);
+    let mut processor = MasterEffectProcessor::new(&device, &queue, &program);
     processor.watch_effect_manifests(
         ["video-repeater", "transition-lab"]
             .map(|id| root.join(id).join("effect.json"))
@@ -1327,4 +1327,95 @@ fn repeater_retains_previous_signal_and_transition_endpoints_are_exact() {
             }
         }
     }
+}
+
+#[test]
+fn a_tap_reads_a_small_copy_of_the_program() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let program = ProgramTarget::new(&device, [1280, 720]);
+    let mut tap = ProgramTap::new(&device, &program);
+    assert!(tap.fits(&program));
+    assert!(!tap.fits(&ProgramTarget::new(&device, [720, 1280])));
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("fill-program"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &program.view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::RED),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    tap.capture(&queue, &mut encoder);
+    queue.submit([encoder.finish()]);
+    let mut seen = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while seen == 0 && Instant::now() < deadline {
+        tap.poll(&device, |frame| {
+            assert_eq!(frame.extent, [320, 180]);
+            for row in frame.data.chunks(frame.stride as usize) {
+                assert!(row[..320 * 4].chunks(4).all(|p| p == [255, 0, 0, 255]));
+            }
+            seen += 1;
+        });
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(seen, 1);
+}
+
+#[test]
+fn a_master_slot_applies_its_lookup_table() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    // Every color turns into what is left of white, red and blue swapped.
+    let mut table = "LUT_3D_SIZE 2\n".to_owned();
+    for index in 0..8 {
+        let [r, g, b] = [index & 1, index >> 1 & 1, index >> 2 & 1];
+        table += &format!("{} {} {}\n", 1 - b, 1 - g, 1 - r);
+    }
+    let cube = std::env::temp_dir().join(format!("virtual-master-{}.cube", std::process::id()));
+    fs::write(&cube, table).unwrap();
+    let program = ProgramTarget::new(&device, [SIZE, SIZE]);
+    let presenter = ProgramPresenter::new(&device, &program, PROGRAM_FORMAT);
+    let mut processor = MasterEffectProcessor::new(&device, &queue, &program);
+    processor.watch_effect_manifest(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../effects/color-studio/effect.json"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !processor.custom_effect_loaded("color-studio") && Instant::now() < deadline {
+        processor.poll_effect_reload();
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut chain = MasterEffectChain::default();
+    chain.slots[1] = MasterEffectSlot {
+        kind: MasterEffectKind::Custom,
+        package_id: "color-studio".to_owned(),
+        ..MasterEffectSlot::default()
+    };
+    let mut draw = |chain: &MasterEffectChain| {
+        processor.load_effect_files(chain);
+        render_master_color(
+            &device,
+            &queue,
+            &program,
+            &mut processor,
+            &presenter,
+            wgpu::Color::RED,
+            chain,
+        )
+    };
+    assert_eq!(draw(&chain), [255, 0, 0, 255]);
+    chain.slots[1].files.lut = Some(cube.clone());
+    assert_eq!(draw(&chain), [255, 255, 0, 255]);
+    fs::remove_file(cube).unwrap();
 }

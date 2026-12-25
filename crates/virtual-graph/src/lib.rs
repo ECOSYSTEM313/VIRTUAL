@@ -7,6 +7,7 @@
 mod builtin;
 mod compiler;
 mod model;
+mod patch;
 mod transaction;
 
 pub use builtin::{
@@ -21,6 +22,11 @@ pub use model::{
     ColorSpace, Edge, FallbackBehavior, GraphRevision, LEGACY_NODE_KIND_PREFIX, NODE_KIND_PREFIX,
     NodeContract, NodeId, NodeInstance, NodeRegistry, ParameterValue, PortContract, PortDirection,
     PortRef, PortType, ProjectGraph, QualityLevel, RateDomain, ResolutionPolicy, SchemaId, Units,
+};
+pub use patch::{
+    DeckPatch, EffectFiles, MAX_PATCH_NODES, PATCH_BELOW, PATCH_EFFECT_PREFIX, PATCH_IN, PATCH_OUT,
+    PATCH_OUTPUT, PATCH_PICTURE, PatchError, node_parameter, picture_node_contract,
+    split_node_parameter,
 };
 pub use transaction::{
     CommitPoint, CommitReceipt, GraphTransaction, TimelinePosition, TransactionError,

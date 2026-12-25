@@ -28,6 +28,8 @@ const BLOCK: usize = 1024;
 /// What to play: a snapshot of the sequence, its media, and where to start.
 pub(crate) struct Plan {
     pub sequence: ShowSequence,
+    /// The sequences its clips may play.
+    pub others: Vec<ShowSequence>,
     /// Pool asset id to file.
     pub paths: Vec<(u64, PathBuf)>,
     /// First timeline sample to play.
@@ -184,7 +186,12 @@ fn mix(shared: &Shared) {
             playing = plan.map(|plan| {
                 (
                     generation,
-                    SequenceMixer::new(&plan.sequence, shared.sample_rate, plan.start),
+                    SequenceMixer::new(
+                        &plan.sequence,
+                        &plan.others,
+                        shared.sample_rate,
+                        plan.start,
+                    ),
                     FileAudioSources::new(shared.sample_rate, plan.paths),
                 )
             });
@@ -360,6 +367,12 @@ impl crate::State {
                     frame_to_sample(self.ui.sequence.rate(), editor.frame, engine.sample_rate());
                 engine.start(Plan {
                     sequence: self.ui.sequence.clone(),
+                    others: self
+                        .ui
+                        .parked
+                        .iter()
+                        .map(|parked| parked.sequence.clone())
+                        .collect(),
                     paths: self
                         .ui
                         .media_pool
@@ -438,6 +451,7 @@ mod tests {
             track: AUDIO_TRACK_BASE,
             asset: 1,
             legacy_slot: None,
+            kind: Default::default(),
             name: "take".into(),
             start,
             duration,
@@ -491,6 +505,7 @@ mod tests {
         let engine = AudioEngine::new(48_000);
         let plan = |start| Plan {
             sequence: sequence.clone(),
+            others: Vec::new(),
             paths: vec![(1, file.clone())],
             start,
         };
@@ -563,6 +578,7 @@ mod tests {
         let engine = AudioEngine::new(48_000);
         engine.start(Plan {
             sequence: sequence.clone(),
+            others: Vec::new(),
             paths: vec![(1, file), (2, dir.join("gone.wav"))],
             start: 0,
         });
@@ -581,6 +597,7 @@ mod tests {
         loud.clips[0].gain_cb = 240;
         engine.start(Plan {
             sequence: loud,
+            others: Vec::new(),
             paths: vec![(1, dir.join("ramp.wav"))],
             start: 24_000,
         });
@@ -592,6 +609,7 @@ mod tests {
         missing.clips[0].asset = 2;
         engine.start(Plan {
             sequence: missing,
+            others: Vec::new(),
             paths: vec![(2, dir.join("gone.wav"))],
             start: 0,
         });

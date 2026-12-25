@@ -356,6 +356,7 @@ pub(super) fn draw_session(ui: &mut egui::Ui, state: &mut UiState) {
                     )
                 };
                 widgets::lamp(ui, color, label).on_hover_text(hint);
+                super::scopes::toggle(ui, &mut state.scopes);
             });
             let picture = if live {
                 state.program_texture.map(|texture| {

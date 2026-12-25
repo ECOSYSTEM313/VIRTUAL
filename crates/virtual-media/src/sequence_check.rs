@@ -61,16 +61,18 @@ pub fn validate_clip_source(
 }
 
 /// Probe each distinct path once and check every clip before an OTIO write.
+/// `sources` are pool assets by identity.
 pub fn validate_sequence_sources(
     sequence: &ShowSequence,
     sources: &[(u64, PathBuf)],
 ) -> Result<(), String> {
     sequence.validate().map_err(str::to_owned)?;
     let mut movies: HashMap<&Path, MovieMetadata> = HashMap::new();
-    for clip in &sequence.clips {
+    // Adjustment layers and nested sequences have no file of their own.
+    for clip in sequence.clips.iter().filter(|clip| clip.kind.is_media()) {
         let path = sources
             .iter()
-            .find(|(id, _)| *id == clip.id)
+            .find(|(id, _)| *id == clip.asset)
             .map(|(_, path)| path.as_path())
             .ok_or_else(|| {
                 format!(
@@ -130,6 +132,7 @@ mod tests {
             track: 0,
             asset: 1,
             legacy_slot: None,
+            kind: Default::default(),
             name: "test".into(),
             start: 0,
             duration: 50,

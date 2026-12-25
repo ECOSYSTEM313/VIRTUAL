@@ -116,6 +116,12 @@ pub(super) fn checks(
         .filter(|deck| super::keying::shows_a_stage(&state.deck_packages[deck.index()]))
         .map(|deck| deck.label())
         .collect();
+    let mut unread = state.unread_effect_files();
+    for deck in DeckId::ALL {
+        if let Some(problem) = &state.patch_problems[deck.index()] {
+            unread.push(format!("Deck {} patch: {problem}", deck.label()));
+        }
+    }
     let effects = [
         (state.effect_reload_failed, &state.effect_reload_status),
         (
@@ -204,6 +210,14 @@ pub(super) fn checks(
             "effect package rejected".to_owned(),
             effects,
             Some(Workspace::Setup),
+        ),
+        check(
+            "effect-files",
+            "Effect files",
+            !unread.is_empty(),
+            format!("{} effect file(s) unreadable", unread.len()),
+            unread.join("\n"),
+            Some(Workspace::Performance),
         ),
         check(
             "keying",

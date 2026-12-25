@@ -130,7 +130,7 @@ drift, linked edits and backward-version rejection.
 
 Not done, and deliberately left for later milestones: sample-accurate audio
 time (there is no audio decode yet), showing more than four layers at once
-(needs the render graph of milestone 4), nested sequences, and source marks
+(needs the render graph of milestone 4), and source marks
 stored as frames. Removing a track clears that sequence's undo history, and
 undo history is not saved with the project.
 
@@ -328,9 +328,13 @@ the mixer. That predates this work and export reproduces it faithfully.
   mixes on the GPU with the shader the preview and export use. A spare that is
   late costs the transition, not the show. Tested frame by frame with real
   files and a simulated playhead; not yet rehearsed with show media.
+- *Adjustment layers and nested sequences* are clip kinds. An adjustment clip's
+  look and its deck's effect treat the picture beneath it. A nested clip names
+  another sequence by a stable identity; cycles and more than four levels are
+  refused. Preview, export, WAV mixdown and live playback use the same rules.
 - *Not done:* effect packages, multiple instances or a per-clip effect order (clips use the
-  deck's stages and their order); track-level effects; titles, masks and nested
-  sequences; scopes, curves and color management. Temporal effects are still
+  deck's stages and their order); track-level effects; titles and masks;
+  curves and color management. Temporal effects are still
   not rendered offline.
 
 ### 6. Professional workflows and ecosystem

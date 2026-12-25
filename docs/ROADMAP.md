@@ -455,32 +455,37 @@ Also not yet implemented:
 ## Studio plan: what VIRTUAL has and what is missing
 
 Compared on 2026-12-25 with the "Rust Video Studio" plan and its ten packs.
-The order below is a proposal, not a commitment.
+The table was updated the same day, after the first four steps were built.
 
 | Pack or area | In VIRTUAL | Missing |
 |---|---|---|
-| 01 Keying | Keying Studio: chroma, exact RGB and brightness keys, matte cleaning, shrink/grow and feather, spill removal, edge color repair, garbage and holdout areas, a view of each stage | Difference key against a clean plate, several key colors, light wrap, drawn mask shapes, matte over time, segmentation and depth |
+| 01 Keying | Keying Studio: chroma, exact RGB and brightness keys, matte cleaning, shrink/grow and feather, spill removal, edge color repair, garbage and holdout areas, a difference key against a clean plate, light wrap, a view of each stage | Several key colors, drawn mask shapes, matte over time, segmentation and depth |
 | 02 Optical | Bloom, two-pass blur, God Rays, Anamorphic Flare, Gravitational Lens | Lens blur, halation, lens correction |
 | 03 Analog | Analog CRT, Jitter & Noise | A tape (VHS) model |
 | 04 Temporal | Feedback, trails, Video Repeater, Temporal melt, Spectral echo | Delays of many frames, slit-scan, datamosh |
-| 05 Color | Contrast, saturation, hue, levels, gamma | Lift/gamma/gain wheels, curves, LUT files, waveform and vector scopes |
-| 06 Procedural | 38 generators, recursion and cellular packages | Noise and shape nodes that can be combined |
+| 05 Color | Color Studio with lift/gamma/gain wheels and LUT files, waveform, parade, vectorscope and histogram | Curves, grading one range of colors, color management |
+| 06 Procedural | 38 generators, recursion and cellular packages, gradient, noise and shape nodes | More drawing nodes, such as cells and text |
 | 07 Motion | Clip motion with keyframes | Tracking, stabilizing, optical flow |
 | 08 Live | Decks, scenes, cues, MIDI, OSC, sound, projection mapping, NDI | Syphon and Spout |
 | 09 3D and 10 AI | Line-drawn 3D generators only | Models, lights, depth, segmentation |
-| Editing | Tracks, trims, keyframed looks, transitions, movie export | Nested sequences, titles, adjustment layers, multicam, proxies, captions |
-| Engine | Manifests, hot reload, linear-light mixing in 8-bit sRGB targets, a typed graph runtime | 16-bit working pictures and HDR, a node editor, a shader editor in the app |
+| Editing | Tracks, trims, keyframed looks, transitions, nested sequences, adjustment layers, movie export | Titles, multicam, proxies, captions |
+| Engine | Manifests, hot reload, linear-light mixing, 16-bit deck pictures, a typed graph runtime, a node editor for decks | A 16-bit master mix and HDR, a shader editor in the app |
 
-Proposed order:
+Done on 2026-12-25:
 
-1. **Light wrap and difference key.** Light wrap needs the layers below a deck
-   while its key is drawn, and the difference key needs a stored clean plate.
-   Both are changes to the mixer, not only new packages.
-2. **Color pack.** Scopes, lift/gamma/gain and LUT files. It should come with
-   16-bit working pictures, because grading makes 8-bit steps visible.
-3. **Editing.** Adjustment layers and nested sequences, which build on the
-   timeline looks and exporter that exist.
-4. **Node editor** on the graph runtime. Tracking, 3D and AI come after it.
+1. **Light wrap and difference key.**
+2. **Color.** Scopes, lift/gamma/gain wheels, LUT files and 16-bit deck
+   pictures. The mix itself is still 8-bit.
+3. **Editing.** Adjustment layers and nested sequences.
+4. **Node editor** for deck patches, compiled by the graph runtime.
+
+Proposed next, in this order:
+
+1. **A 16-bit master mix.** It removes the last 8-bit step between a grade and
+   the output, and HDR needs it.
+2. **Drawn masks and curves**, for keying, grading and the timeline alike.
+3. **Titles** on the timeline.
+4. **Tracking**, then 3D and AI.
 
 ## Idea backlog
 

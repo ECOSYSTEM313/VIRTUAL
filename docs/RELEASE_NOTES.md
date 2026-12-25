@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Nodes (2026-12-25)
+
+- New **Nodes** workspace: wire several effects, masks, blends, drawn shapes and
+  the layers beneath into one treatment of a deck. Five templates, undo, and a
+  live picture of the selected node. See the operator guide, **Nodes**.
+- A patch's settings can be modulated, learned by MIDI and saved like any
+  effect's.
+
+### Color (2026-12-25)
+
+- New effect **Color Studio** for decks and master slots: exposure, white
+  balance, contrast, lift, gamma and gain wheels, `.cube` lookup tables and six
+  looks.
+- **Scopes** for Program and the timeline preview: waveform, RGB parade,
+  vectorscope and histogram.
+- Deck effects now work in 16 bits per channel, so grades and soft edges show
+  fewer steps. The finished mix and the master slots stay at 8 bits.
+
+### Adjustment layers and nested sequences (2026-12-25)
+
+- A deck, or a clip on the timeline, can be an adjustment layer: its effects
+  work on the picture beneath it.
+- A sequence can play inside another, with its sound, up to four deep. **Nest
+  selection** makes one from the selected clips. Preview, movie export, WAV
+  mixdown and live playback all follow.
+
 ### Generators (2026-12-25)
 
 - 15 new patterns, 38 in all: four drawn by the live sound, six moving scenes and
@@ -36,7 +62,15 @@
 - **Find screen color** reads the screen's color from the picture.
 - The Show check warns while a deck shows a stage of its key instead of the
   result.
+- **Clean plate** keys anything that differs from a still of the empty shot, so
+  a fixed camera needs no screen. **Take clean plate** makes the still.
+- **Light wrap** lets the decks beneath spill light over the subject's edge.
+- The Show check lists lookup tables, plates and patches that do not work, and
+  **Pack show…** copies the tables and plates along.
 - The older **Chroma key** and **Luma key** are unchanged.
+- Projects keep format version 10. An older build drops patches, effect files
+  and adjustment layers when it saves, and cannot open a timeline that has
+  adjustment or nested clips.
 
 ### Other changes (2026-12-25)
 

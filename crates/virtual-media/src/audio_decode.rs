@@ -447,12 +447,13 @@ pub fn audio_peaks(path: &Path, per_second: u32, max_seconds: u32) -> Result<Vec
 pub fn export_sequence_wav(
     path: &Path,
     sequence: &ShowSequence,
+    others: &[ShowSequence],
     sources: &[(u64, PathBuf)],
     sample_rate: u32,
 ) -> Result<(u64, bool), String> {
     use std::io::Write;
     sequence.validate().map_err(str::to_owned)?;
-    let mut mixer = SequenceMixer::new(sequence, sample_rate, 0);
+    let mut mixer = SequenceMixer::new(sequence, others, sample_rate, 0);
     let total = virtual_core::sequence_audio::frame_to_sample(
         sequence.rate(),
         sequence.duration(),
@@ -630,6 +631,7 @@ mod tests {
             track: AUDIO_TRACK_BASE,
             asset,
             legacy_slot: None,
+            kind: Default::default(),
             name: "take".into(),
             start,
             duration,
@@ -666,7 +668,8 @@ mod tests {
         };
         let sources = [(1, file.clone())];
         let out = dir.join("mix.wav");
-        let (frames, clipped) = export_sequence_wav(&out, &sequence, &sources, 48_000).unwrap();
+        let (frames, clipped) =
+            export_sequence_wav(&out, &sequence, &[], &sources, 48_000).unwrap();
         assert_eq!((frames, clipped), (96_000, false));
         let bytes = std::fs::read(&out).unwrap();
         assert_eq!(bytes.len(), 44 + 96_000 * 4);
@@ -696,14 +699,14 @@ mod tests {
         near(72_000 + 12_000, 0.25 * 10.0_f32.powf(-0.3));
         // Clipping is reported, and the file is limited rather than wrapped.
         sequence.clips[0].gain_cb = 240;
-        let (_, clipped) = export_sequence_wav(&out, &sequence, &sources, 48_000).unwrap();
+        let (_, clipped) = export_sequence_wav(&out, &sequence, &[], &sources, 48_000).unwrap();
         assert!(clipped);
         let bytes = std::fs::read(&out).unwrap();
         assert_eq!(i16::from_le_bytes([bytes[44], bytes[45]]), i16::MAX);
         // A source that cannot be read fails the export and leaves the old file.
         let before = std::fs::read(&out).unwrap();
         let missing = [(1, dir.join("gone.wav"))];
-        assert!(export_sequence_wav(&out, &sequence, &missing, 48_000).is_err());
+        assert!(export_sequence_wav(&out, &sequence, &[], &missing, 48_000).is_err());
         assert_eq!(std::fs::read(&out).unwrap(), before);
         assert!(
             std::fs::read_dir(&dir).unwrap().count() == 2,
@@ -743,6 +746,7 @@ mod tests {
             gain: 1.0,
             fade_in: 0,
             fade_out: 0,
+            within: Vec::new(),
         };
         let mut block = vec![1.0; 64];
         sources.read(&voice(10, 1), 24_000, &mut block);

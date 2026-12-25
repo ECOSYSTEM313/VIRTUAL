@@ -535,22 +535,8 @@ pub(super) fn midi_target_label_for_state(target: ControlTarget, state: &UiState
             deck,
             parameter_key,
         } => {
-            let deck_index = usize::from(deck);
-            let label = state
-                .deck_packages
-                .get(deck_index)
-                .and_then(|effect| {
-                    state
-                        .deck_effect_packages
-                        .iter()
-                        .find(|package| package.id == effect.package_id)
-                })
-                .and_then(|package| {
-                    package.parameters.iter().find(|parameter| {
-                        effect_parameter_key(&package.id, &parameter.id) == parameter_key
-                    })
-                });
-            label.map_or_else(
+            let parameter = state.deck_parameter(usize::from(deck), parameter_key);
+            parameter.map_or_else(
                 || midi_target_label(target),
                 |parameter| format!("Deck {} · {}", deck_label(deck), parameter.label),
             )

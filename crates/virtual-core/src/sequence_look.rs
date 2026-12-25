@@ -517,6 +517,9 @@ impl ShowSequence {
         let from = self
             .clip_before(clip)
             .filter(|from| from.enabled && clip.enabled)?;
+        if transition.kind.overlaps() && (from.is_adjustment() || clip.is_adjustment()) {
+            return None;
+        }
         let before = transition.duration / 2;
         Some(Transition {
             from,
@@ -591,6 +594,9 @@ impl ShowSequence {
         let from = self
             .clip_before(to)
             .ok_or("A transition needs a clip that ends where this one starts")?;
+        if kind.overlaps() && (from.is_adjustment() || to.is_adjustment()) {
+            return Err("An adjustment layer has no picture to mix: fade it, or use Dip");
+        }
         let share = |clip: &SequenceClip, other: bool| clip.duration / if other { 2 } else { 1 };
         let mut before = share(from, from.transition.is_some());
         let mut after = share(

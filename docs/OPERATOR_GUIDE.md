@@ -89,10 +89,11 @@ cargo run --release -p virtual-app
 
 The window is one top bar, one workspace and one status bar. The top bar holds
 the **File** menu, the workspace tabs (**Perform**, **Edit**, **Cues**,
-**Audio**, **Setup**), tempo and quantize, **MIDI**, **Theme**, **Show mode**, **Freeze**
+**Nodes**, **Audio**, **Setup**), tempo and quantize, **MIDI**, **Theme**, **Show mode**, **Freeze**
 and **BLACKOUT**. In every workspace except Edit, the **Program** panel on the
 right keeps the live picture, crossfader, master, layers and output buttons in
-reach. Drag its edge to resize it.
+reach. Drag its edge to resize it. **Scopes** above the picture opens the
+[measuring window](#color-studio-and-scopes).
 
 The left end of the status bar summarizes output health, missing or
 still-loading media, requested MIDI devices that have not connected, a
@@ -330,6 +331,37 @@ Neutral, Neon night, Blacklight, Glitch and Halation. **Reset chain** or
 **Reset effects** restores neutral parameters, full wet, no bypass and the
 legacy-compatible Geometry → Color → Stylize order.
 
+**Adjustment layer.** Tick this at the top of a deck's **Deck** tab and the deck
+stops showing its own source. Its effects then work on the picture of the layers
+beneath it. The deck's level sets how much of the treatment shows. Use it to
+grade or blur several decks at once, and leave the decks above it alone.
+
+### Color Studio and scopes
+
+**Color Studio** grades a deck, a master slot, or the layers beneath an
+adjustment layer.
+
+- **Basics** hold exposure, white balance, contrast, saturation, shadows and
+  highlights. **Vibrance** raises weak colors more than strong ones.
+- The three wheels color the shadows (**Lift**), the middle (**Gamma**) and the
+  highlights (**Gain**). Drag inside a wheel to push the color that way, hold
+  `Shift` for fine moves and double-click to center it. The slider beside it
+  sets the brightness.
+- **Lookup table** takes a `.cube` file from a grading program or camera maker.
+  It is applied after everything else. **LUT amount** blends it in.
+- A file that is missing or cannot be read is listed in the Show check under
+  **Effect files**. The effect runs without it.
+
+**Scopes** measure the picture: **Waveform** (brightness across the frame),
+**Parade** (red, green and blue side by side), **Vectorscope** (hue and
+saturation, with a line for skin tones) and **Histogram**. The window also gives
+the share of the picture that is clipped or fully black. It measures Program, or
+the timeline preview while the Edit workspace shows one, and says which.
+
+Decks are worked on in 16 bits per channel. The finished mix is 8-bit, so for a
+strong grade of the whole picture use an adjustment layer on the top deck rather
+than a master slot; it shows less banding.
+
 Effects run on each source before deck composition. Slot order, bypass and wet
 mix are saved in the project. Existing projects that predate effect slots open
 with the legacy-compatible default order.
@@ -432,9 +464,67 @@ built-in effects and before its selected layer blend.
    to try another edge with the same color.
 6. If the frame shows the studio, set **Keep only** to a rectangle around the
    subject. If part of the subject disappears, cover it with **Never key**.
+7. To seat the subject in the scene, raise **Light wrap**. Light from the decks
+   beneath then spills over the subject's edge; **Wrap width** sets how far. It
+   needs a visible deck beneath and does nothing in a master slot.
+
+### Key without a screen
+
+With a camera that does not move, a still of the empty shot can replace the
+screen.
+
+1. Choose **Keying Studio** and press **Clean plate**.
+2. Clear the subject out of the shot and press **Take clean plate**. VIRTUAL
+   averages 16 frames of the deck into a picture in the workspace's `plates`
+   folder. You can also choose a picture of your own.
+3. Bring the subject back. Everything that differs from the plate is kept.
+   Raise **Tolerance** if the background flickers through, and **Ignore
+   shadows** if the subject's shadow is kept.
+
+Take a new plate whenever the camera, its exposure or the lighting changes. A
+subject with the same color as the wall behind it cannot be separated this way.
 
 A view other than Result also appears on Program. The deck's panel, the status
 bar and the Show check say so until you change it back.
+
+## Nodes
+
+A deck normally runs one effect package. In the **Nodes** workspace you wire
+several together, with masks, blends and the layers beneath, into one treatment
+of that deck.
+
+1. Choose the deck. A dot marks the decks that already run a patch. **Start
+   from** keeps the deck's current effect as the first node; **Templates** offers
+   five patches to start from.
+2. Add a node with **Add node**, or right-click the canvas to put it where you
+   click. A node added while another is selected goes behind it.
+3. Drag from an output to an input to wire them. Right-click a node to remove or
+   duplicate it or to cut its wires.
+4. Select a node to see its picture and its settings on the right. The settings
+   have the same looks, files and MIDI learn as in the **Effects** tab.
+
+| Node | What it does |
+|---|---|
+| Picture | What the deck plays, after its transform and built-in effects |
+| Layers below | What the audience sees of the decks under this one |
+| Blend | Lays one picture over another, with any blend mode |
+| Mask | Cuts a picture out with the brightness, opacity or one color of another |
+| Transform, Soften, Color | Move, blur or tint a picture |
+| Gradient, Noise, Shape | Draw a picture, mostly for use as a mask |
+| Effects | Every deck effect, each with its own **Mix** |
+
+- `Cmd/Ctrl+Z` undoes a wiring change and `Cmd/Ctrl+Shift+Z` repeats it.
+  `Delete` removes the selected node and joins its wires. **Show all** fits
+  the patch into view.
+- Click an empty part of the canvas for **Bypass** and **Wet** of the whole patch.
+- A patch holds up to 32 nodes. A wire that would feed a node its own result is
+  refused.
+- To run a patch, choose **Node patch** among the deck's effects. Choosing
+  another effect there puts the patch aside, and **Bring back this deck's last
+  patch** restores it until you close VIRTUAL.
+- Each node is one more pass on the graphics card. Watch the frame time, and
+  rehearse large patches at the show's output size.
+- Patches are saved with the show. Wiring is locked in Show Mode.
 
 ## Layer transforms
 
@@ -579,6 +669,25 @@ kind and length in the Clip tab. Linked sound cross-fades with its picture.
   transitions on two decks at once, a larger one on one deck; the lower tracks
   cut. Plain cuts between files are read ahead in the same way, so a deck does
   not go black while its decoder starts.
+
+**Adjustment layers.** **Add → Adjustment layer** puts a clip on a free video
+track above, over the marked range or the clip at the playhead. It has no picture
+of its own: its look, its fades and its deck's effect apply to the decks beneath
+it. It needs a track routed to a deck that no other clip uses at that time.
+
+**Nested sequences.** **Add → Sequence** plays another sequence as one clip.
+**Nest selection** turns the selected clips into a sequence of their own and
+puts that in their place. Double-click the clip to open what is inside; changes
+there show wherever it is used.
+
+- The picture and the sound are two linked clips. Remove the sound clip to
+  nest the picture alone.
+- Sequences can be nested four deep. A sequence cannot contain itself.
+- Inside, the clips' own looks and transitions apply. Deck effects and
+  transforms do not; the ones of the deck that plays the nested clip treat the
+  finished result.
+- Live, VIRTUAL draws a nested sequence ahead of the playhead and shows it on
+  its clip's deck. Release the timeline to edit what is inside.
 
 **Export…** renders all of this to the movie. A **Timeline…** (OpenTimelineIO)
 export carries dissolves; looks, fades, gains and other transitions are stored as
@@ -965,8 +1074,8 @@ the slot is live, a successful relink launches the replacement automatically.
 
 ## Move a show to another machine
 
-**File → Pack show…** copies the show, every clip and timeline file it uses, and
-any effect package that does not come with VIRTUAL into a new folder. The copy
+**File → Pack show…** copies the show, every clip and timeline file it uses,
+the lookup tables and clean plates of its effects, and any effect package that does not come with VIRTUAL into a new folder. The copy
 continues in the background; **File → Stop packing** ends it and removes the
 unfinished folder. An existing folder is never written to.
 

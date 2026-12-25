@@ -212,11 +212,22 @@ impl ProjectFile {
         if self
             .sequences()
             .flat_map(|sequence| &sequence.clips)
+            .filter(|clip| clip.kind.is_media())
             .any(|clip| self.media.iter().all(|asset| asset.id != clip.asset))
         {
             return Err(ProjectError::InvalidValue(
                 "a timeline clip refers to media that is not in the pool".into(),
             ));
+        }
+        if self
+            .sequences()
+            .any(|sequence| sequence.clips.iter().any(|clip| clip.nested().is_some()))
+        {
+            let all: Vec<_> = self.sequences().cloned().collect();
+            for sequence in &all {
+                virtual_core::sequence::nesting_problem(sequence, &all)
+                    .map_err(|error| ProjectError::InvalidValue(error.into()))?;
+            }
         }
         if self.format != PROJECT_FORMAT && self.format != LEGACY_PROJECT_FORMAT {
             return Err(ProjectError::WrongFormat(self.format.clone()));
@@ -632,11 +643,21 @@ fn valid_effect_slots(slots: &[EffectSlotProject]) -> bool {
 fn valid_deck_package(package: &DeckPackageProject) -> bool {
     unit(package.mix)
         && (package.package_id.is_empty() || valid_effect_id(&package.package_id))
-        && package.parameters.len() <= 32
+        && package.parameters.len()
+            <= if package.patch.is_some() {
+                MAX_PATCH_PARAMETERS
+            } else {
+                32
+            }
         && package
-            .parameters
-            .iter()
-            .all(|parameter| valid_effect_id(&parameter.id) && parameter.value.is_finite())
+            .patch
+            .as_ref()
+            .is_none_or(|patch| patch.validate().is_ok() && patch.files.values().all(valid_files))
+        && valid_files(&package.files)
+        && package.parameters.iter().all(|parameter| {
+            valid_parameter_id(&parameter.id, package.patch.is_some())
+                && parameter.value.is_finite()
+        })
         && {
             let mut ids = std::collections::HashSet::new();
             package
@@ -659,6 +680,7 @@ fn valid_master_effects(effects: &MasterEffectsProject) -> bool {
                 && effect_value(slot.amount, 0.0, 32.0)
                 && effect_value(slot.feedback, 0.0, 0.99)
                 && slot.parameters.len() <= 32
+                && valid_files(&slot.files)
                 && slot
                     .parameters
                     .iter()
@@ -690,6 +712,26 @@ fn valid_master_modulation(modulation: &MasterModulationProject) -> bool {
                 && effect_value(route.amount, -1.0, 1.0)
                 && (!route.enabled || route.parameter_key != 0)
         })
+}
+
+/// Most node settings one patch may carry.
+const MAX_PATCH_PARAMETERS: usize = 1024;
+
+/// A package's own setting, or in a patch a node's.
+fn valid_parameter_id(id: &str, patch: bool) -> bool {
+    valid_effect_id(id)
+        || patch
+            && id.len() <= 80
+            && virtual_graph::split_node_parameter(id).is_some_and(|(_, id)| {
+                id.bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            })
+}
+
+fn valid_files(files: &virtual_graph::EffectFiles) -> bool {
+    files
+        .iter()
+        .all(|path| !path.as_os_str().is_empty() && path.as_os_str().len() <= 4096)
 }
 
 fn valid_effect_id(value: &str) -> bool {
@@ -938,6 +980,9 @@ pub struct MasterEffectSlotProject {
     pub package_id: String,
     #[serde(default)]
     pub parameters: Vec<EffectParameterValueProject>,
+    /// The picture and look-up table the effect uses.
+    #[serde(default, skip_serializing_if = "virtual_graph::EffectFiles::is_empty")]
+    pub files: virtual_graph::EffectFiles,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -956,6 +1001,7 @@ impl Default for MasterEffectSlotProject {
             feedback: default_feedback_amount(),
             package_id: String::new(),
             parameters: Vec::new(),
+            files: Default::default(),
         }
     }
 }
@@ -1066,6 +1112,9 @@ pub struct DeckMixProject {
     pub solo: bool,
     #[serde(default)]
     pub bypassed: bool,
+    /// The deck treats what is beneath it instead of showing its source.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adjustment: bool,
     #[serde(default)]
     pub transform: TransformProject,
     #[serde(default)]
@@ -1088,6 +1137,7 @@ impl DeckMixProject {
             bus: self.bus,
             solo: self.solo,
             bypassed: self.bypassed,
+            adjustment: self.adjustment,
             transform: self.transform,
             blend_mode: self.blend_mode,
             effects: self.effects.clone(),
@@ -1104,6 +1154,7 @@ impl DeckMixProject {
             bus: deck.bus,
             solo: deck.solo,
             bypassed: deck.bypassed,
+            adjustment: deck.adjustment,
             transform: deck.transform,
             blend_mode: deck.blend_mode,
             effects: deck.effects.clone(),
@@ -1401,6 +1452,9 @@ pub struct DeckProject {
     pub solo: bool,
     #[serde(default)]
     pub bypassed: bool,
+    /// The deck treats what is beneath it instead of showing its source.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adjustment: bool,
     pub transport: TransportProject,
     #[serde(default)]
     pub transform: TransformProject,
@@ -1432,6 +1486,7 @@ impl Default for DeckProject {
             bus: CrossfadeBusProject::Left,
             solo: false,
             bypassed: false,
+            adjustment: false,
             transport: TransportProject::default(),
             transform: TransformProject::default(),
             blend_mode: BlendModeProject::Normal,
@@ -1457,6 +1512,12 @@ pub struct DeckPackageProject {
     pub parameters: Vec<EffectParameterValueProject>,
     #[serde(default = "default_deck_package_modulation")]
     pub modulation: [DeckPackageModulationRouteProject; 8],
+    /// The picture and look-up table the effect uses.
+    #[serde(default, skip_serializing_if = "virtual_graph::EffectFiles::is_empty")]
+    pub files: virtual_graph::EffectFiles,
+    /// The deck's own node patch, when it runs one in place of a package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<virtual_graph::DeckPatch>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1490,6 +1551,8 @@ impl Default for DeckPackageProject {
             package_id: String::new(),
             parameters: Vec::new(),
             modulation: default_deck_package_modulation(),
+            files: Default::default(),
+            patch: None,
         }
     }
 }
@@ -2287,7 +2350,7 @@ pub fn migrate_sequence_media(project: &mut ProjectFile) {
     for index in 0..project.sequence.clips.len() {
         let clip = &project.sequence.clips[index];
         let slot = clip.legacy_slot;
-        if clip.asset != 0 {
+        if clip.asset != 0 || !clip.kind.is_media() {
             project.sequence.clips[index].legacy_slot = None;
             continue;
         }
@@ -2376,18 +2439,42 @@ pub fn migrate_sequence_model(project: &mut ProjectFile) {
     }
 }
 
+/// Every file the project refers to: media, and the pictures and look-up
+/// tables of its effects.
 pub(crate) fn media_paths(project: &mut ProjectFile) -> impl Iterator<Item = &mut PathBuf> {
-    project
-        .decks
-        .iter_mut()
-        .flat_map(|deck| deck.clips.iter_mut().flatten())
-        .chain(
-            project
-                .media
+    let mut paths: Vec<&mut PathBuf> = Vec::new();
+    let mut packages: Vec<&mut DeckPackageProject> = Vec::new();
+    let mut chains = vec![&mut project.settings.master_effects];
+    for deck in &mut project.decks {
+        paths.extend(deck.clips.iter_mut().flatten());
+        packages.push(&mut deck.package);
+    }
+    for snapshot in &mut project.snapshots {
+        packages.extend(snapshot.decks.iter_mut().map(|deck| &mut deck.package));
+        chains.push(&mut snapshot.master_effects);
+    }
+    paths.extend(
+        project
+            .media
+            .iter_mut()
+            .map(|asset| &mut asset.path)
+            .filter(|path| !path.as_os_str().is_empty()),
+    );
+    for package in packages {
+        paths.extend(package.files.iter_mut());
+        if let Some(patch) = &mut package.patch {
+            paths.extend(patch.files.values_mut().flat_map(|files| files.iter_mut()));
+        }
+    }
+    for chain in chains {
+        paths.extend(
+            chain
+                .slots
                 .iter_mut()
-                .map(|asset| &mut asset.path)
-                .filter(|path| !path.as_os_str().is_empty()),
-        )
+                .flat_map(|slot| slot.files.iter_mut()),
+        );
+    }
+    paths.into_iter()
 }
 
 pub fn save_project_atomic(
@@ -2534,6 +2621,7 @@ mod tests {
             track,
             asset: 0,
             legacy_slot: slot,
+            kind: Default::default(),
             name: format!("clip {id}"),
             start,
             duration: 10,
@@ -3374,6 +3462,107 @@ mod tests {
         assert!(project.validate().is_err());
         project.decks[1].active_slot = None;
         project.decks[1].generator.as_mut().unwrap().fps = 0;
+        assert!(project.validate().is_err());
+    }
+
+    #[test]
+    fn effect_files_patches_and_adjustments_survive_a_save_and_a_move() {
+        use virtual_graph::{DeckPatch, EffectFiles, node_parameter};
+        let base = Path::new("/shows/tour");
+        let file = |name: &str| base.join("looks").join(name);
+        let mut patch = DeckPatch::default();
+        let blur = patch.add("effect.soft-focus", [10.0, 20.0]).unwrap();
+        patch.files.insert(
+            blur,
+            EffectFiles {
+                picture: Some(file("plate.png")),
+                lut: None,
+            },
+        );
+        let mut project = ProjectFile::default();
+        project.decks[1].adjustment = true;
+        project.decks[1].package = DeckPackageProject {
+            package_id: "node-patch".into(),
+            parameters: vec![EffectParameterValueProject {
+                id: node_parameter(blur, "-mix"),
+                value: 0.5,
+            }],
+            patch: Some(patch),
+            ..Default::default()
+        };
+        project.settings.master_effects.slots[0].files.lut = Some(file("night.cube"));
+        project.decks[0].package.files.lut = Some(file("day.cube"));
+        project.snapshots.push(SnapshotProject {
+            id: 1,
+            name: "Look".into(),
+            scope: Default::default(),
+            crossfader: 0.0,
+            equal_power: true,
+            master_opacity: 1.0,
+            layer_order: [0, 1, 2, 3],
+            pinned_deck: None,
+            master_effects: project.settings.master_effects.clone(),
+            master_modulation: Default::default(),
+            decks: project
+                .decks
+                .iter()
+                .map(DeckMixProject::from_deck)
+                .collect(),
+        });
+        project.validate().unwrap();
+        assert!(project.snapshots[0].decks[1].adjustment);
+        let mut moved = project.clone();
+        relativize_media_paths(&mut moved, base);
+        assert!(media_paths(&mut moved).all(|path| path.is_relative()));
+        assert_eq!(media_paths(&mut moved).count(), 6);
+        let text = serde_json::to_string(&moved).unwrap();
+        assert!(!text.contains("/shows/tour"));
+        let mut back: ProjectFile = serde_json::from_str(&text).unwrap();
+        resolve_media_paths(&mut back, base);
+        assert_eq!(back, project);
+        // A show that uses none of this is written as it always was.
+        let plain = serde_json::to_string(&ProjectFile::default()).unwrap();
+        for absent in ["adjustment", "\"files\"", "\"patch\"", "\"kind\":\"media\""] {
+            assert!(!plain.contains(absent), "{absent}");
+        }
+        // A damaged patch is refused.
+        let mut wrong = project;
+        wrong.decks[1]
+            .package
+            .patch
+            .as_mut()
+            .unwrap()
+            .graph
+            .nodes
+            .clear();
+        assert!(wrong.validate().is_err());
+    }
+
+    #[test]
+    fn nested_sequences_need_no_media_but_must_exist_and_not_loop() {
+        use virtual_core::sequence::{ClipKind, SequenceClip, ShowSequence};
+        let nest = |id: u64| -> SequenceClip {
+            let mut clip: SequenceClip = serde_json::from_value(serde_json::json!({
+                "id":1, "track":0, "name":"Nested", "start":0, "duration":30, "source_in":0}))
+            .unwrap();
+            clip.kind = ClipKind::Sequence(id);
+            clip
+        };
+        let mut project = ProjectFile::default();
+        project.sequence.id = 1;
+        project.other_sequences = vec![ShowSequence {
+            id: 2,
+            ..Default::default()
+        }];
+        project.sequence.clips = vec![nest(2)];
+        project.validate().unwrap();
+        // The slot migration must not turn it into missing media.
+        migrate_sequence_media(&mut project);
+        assert!(project.media.is_empty());
+        project.other_sequences[0].clips = vec![nest(1)];
+        assert!(project.validate().is_err());
+        project.other_sequences[0].clips.clear();
+        project.sequence.clips = vec![nest(3)];
         assert!(project.validate().is_err());
     }
 }

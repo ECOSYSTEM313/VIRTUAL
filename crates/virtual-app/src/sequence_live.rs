@@ -8,7 +8,10 @@
 //! the one clip it has, so a slow disk costs a transition, never the show.
 
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use virtual_core::MediaTime;
 use virtual_core::sequence::{SequenceClip, ShowSequence};
@@ -16,6 +19,7 @@ use virtual_media::RgbaFrame;
 
 use crate::audition::{AuditionRequest, AuditionWorker};
 use crate::pool::MediaPool;
+use crate::sequence_render::{RenderScene, SequenceRenderer};
 
 /// Spare pictures per deck; the compositor holds as many.
 const SPARES: usize = virtual_render::PICTURES - 1;
@@ -70,7 +74,11 @@ fn wants(sequence: &ShowSequence, deck: u8, motion: Motion, covered: bool) -> Ve
     let Motion { frame, .. } = motion;
     let mut wants: Vec<(u64, u64)> = Vec::with_capacity(SPARES);
     let mut want = |clip: &SequenceClip, at: u64| {
-        if wants.len() < SPARES && wants.iter().all(|(id, _)| *id != clip.id) {
+        // An adjustment layer has no picture to fetch.
+        if !clip.is_adjustment()
+            && wants.len() < SPARES
+            && wants.iter().all(|(id, _)| *id != clip.id)
+        {
             wants.push((clip.id, at));
         }
     };
@@ -125,6 +133,8 @@ fn wants(sequence: &ShowSequence, deck: u8, motion: Motion, covered: bool) -> Ve
             let through = entry == cut
                 && shown.is_some_and(|now| {
                     now.asset == clip.asset
+                        && clip.kind.is_media()
+                        && now.kind.is_media()
                         && now.speed == clip.speed
                         && clip.speed > 0
                         && now.end() == cut
@@ -142,14 +152,123 @@ fn wants(sequence: &ShowSequence, deck: u8, motion: Motion, covered: bool) -> Ve
 /// What a spare is reading.
 struct Reading {
     clip: u64,
-    path: PathBuf,
+    source: Source,
     still: bool,
+}
+
+#[derive(Clone, PartialEq)]
+enum Source {
+    File(PathBuf),
+    Sequence(u64),
+}
+
+/// The picture a spare is asked for next.
+enum Wanted {
+    /// A time in the file, and where to seek for it.
+    File(MediaTime, MediaTime),
+    /// A frame of a nested sequence.
+    Nested(NestedScene, u64),
+}
+
+/// A sequence as it is drawn inside another, and how large.
+#[derive(Clone)]
+pub(crate) struct NestedScene {
+    pub scene: Arc<RenderScene>,
+    pub extent: [u32; 2],
+}
+
+struct NestedRequest {
+    scene: NestedScene,
+    frame: u64,
+    token: u64,
+}
+
+#[derive(Default)]
+struct NestedSlot {
+    request: Option<NestedRequest>,
+    rest: bool,
+    closed: bool,
+}
+
+/// Draws a nested sequence on a thread and a GPU device of its own, ahead of
+/// the playhead. Like the file readers it answers the newest request only.
+struct NestedWorker {
+    slot: Arc<(Mutex<NestedSlot>, Condvar)>,
+    results: Receiver<(u64, Result<RgbaFrame, String>)>,
+}
+
+impl NestedWorker {
+    fn new() -> Self {
+        let slot = Arc::new((Mutex::new(NestedSlot::default()), Condvar::new()));
+        let (outgoing, results) = mpsc::sync_channel(2);
+        let shared = Arc::clone(&slot);
+        std::thread::Builder::new()
+            .name("virtual-nested-sequence".to_owned())
+            .spawn(move || {
+                let mut renderer: Option<(SequenceRenderer, Vec<PathBuf>)> = None;
+                loop {
+                    let request = {
+                        let (lock, wake) = &*shared;
+                        let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        loop {
+                            if slot.closed {
+                                return;
+                            }
+                            if std::mem::take(&mut slot.rest)
+                                && let Some((renderer, _)) = &mut renderer
+                            {
+                                renderer.rest();
+                            }
+                            if let Some(request) = slot.request.take() {
+                                break request;
+                            }
+                            slot = wake.wait(slot).unwrap_or_else(PoisonError::into_inner);
+                        }
+                    };
+                    let NestedScene { scene, extent } = &request.scene;
+                    let manifests = &scene.look.manifests;
+                    if renderer.as_ref().is_some_and(|(renderer, known)| {
+                        renderer.extent() != *extent || known != manifests
+                    }) {
+                        renderer = None;
+                    }
+                    let result = match &mut renderer {
+                        Some((renderer, _)) => Ok(renderer),
+                        None => SequenceRenderer::new(*extent, manifests)
+                            .map(|made| &mut renderer.insert((made, manifests.clone())).0),
+                    }
+                    .and_then(|renderer| renderer.render(scene, request.frame).map(<[u8]>::to_vec))
+                    .map(|pixels| RgbaFrame {
+                        extent: *extent,
+                        data: pixels.into(),
+                    });
+                    if outgoing.send((request.token, result)).is_err() {
+                        return;
+                    }
+                }
+            })
+            .expect("spawn nested sequence worker");
+        Self { slot, results }
+    }
+
+    fn with_slot(&self, change: impl FnOnce(&mut NestedSlot)) {
+        let (lock, wake) = &*self.slot;
+        change(&mut lock.lock().unwrap_or_else(PoisonError::into_inner));
+        wake.notify_one();
+    }
+}
+
+impl Drop for NestedWorker {
+    fn drop(&mut self) {
+        self.with_slot(|slot| slot.closed = true);
+    }
 }
 
 /// One reader and the picture it last put on the compositor.
 #[derive(Default)]
 struct Spare {
     worker: Option<AuditionWorker>,
+    nested: Option<NestedWorker>,
     reading: Option<Reading>,
     /// Answers to earlier readings carry an older epoch.
     epoch: u64,
@@ -178,14 +297,17 @@ impl Spare {
             if let Some(worker) = &self.worker {
                 worker.rest();
             }
+            if let Some(worker) = &self.nested {
+                worker.with_slot(|slot| (slot.request, slot.rest) = (None, true));
+            }
         }
     }
 
-    fn read(&mut self, reading: Reading, at: u64, time: MediaTime, seek_to: MediaTime, back: bool) {
+    fn read(&mut self, reading: Reading, at: u64, wanted: Wanted, back: bool) {
         if self
             .reading
             .as_ref()
-            .is_none_or(|now| now.clip != reading.clip || now.path != reading.path)
+            .is_none_or(|now| now.clip != reading.clip || now.source != reading.source)
         {
             self.release();
             self.reading = Some(reading);
@@ -200,29 +322,53 @@ impl Spare {
             return;
         }
         self.requested = Some(at);
-        self.worker
-            .get_or_insert_with(AuditionWorker::full_size)
-            .submit(AuditionRequest {
-                path: reading.path.clone(),
-                time,
-                seek_to,
-                token: self.epoch << EPOCH_SHIFT | at,
-            });
+        let token = self.epoch << EPOCH_SHIFT | at;
+        match (wanted, &reading.source) {
+            (Wanted::File(time, seek_to), Source::File(path)) => self
+                .worker
+                .get_or_insert_with(AuditionWorker::full_size)
+                .submit(AuditionRequest {
+                    path: path.clone(),
+                    time,
+                    seek_to,
+                    token,
+                }),
+            (Wanted::Nested(scene, frame), _) => self
+                .nested
+                .get_or_insert_with(NestedWorker::new)
+                .with_slot(|slot| {
+                    slot.request = Some(NestedRequest {
+                        scene,
+                        frame,
+                        token,
+                    });
+                }),
+            (Wanted::File(..), Source::Sequence(_)) => {}
+        }
+    }
+
+    /// The next finished picture of either worker.
+    fn answer(&self) -> Option<(u64, Result<RgbaFrame, String>)> {
+        let file = self.worker.as_ref().and_then(|worker| {
+            let answer = worker.try_recv().ok()?;
+            Some((answer.token, answer.result))
+        });
+        file.or_else(|| self.nested.as_ref()?.results.try_recv().ok())
     }
 
     /// Take finished frames and return the one now due, if it is new.
     fn due(&mut self, motion: Motion) -> Result<Option<RgbaFrame>, String> {
         while self.queue.len() < QUEUE {
-            let Some(Ok(answer)) = self.worker.as_ref().map(AuditionWorker::try_recv) else {
+            let Some((token, result)) = self.answer() else {
                 break;
             };
-            if answer.token >> EPOCH_SHIFT != self.epoch {
+            if token >> EPOCH_SHIFT != self.epoch {
                 continue;
             }
-            match answer.result {
+            match result {
                 Ok(frame) => self
                     .queue
-                    .push_back((answer.token & ((1 << EPOCH_SHIFT) - 1), frame)),
+                    .push_back((token & ((1 << EPOCH_SHIFT) - 1), frame)),
                 Err(error) => {
                     self.failed = true;
                     return Err(error);
@@ -266,12 +412,23 @@ pub(crate) struct DeckPictures {
 #[derive(Default)]
 pub(crate) struct LiveShots {
     decks: [[Spare; SPARES]; 4],
+    /// Nested sequences as they were when the timeline took the decks: an
+    /// armed timeline is not edited.
+    scenes: std::collections::HashMap<u64, NestedScene>,
 }
 
 impl LiveShots {
+    /// Whether a deck has a picture of a clip near the playhead.
+    pub fn shows(&self, deck: usize, clip: u64, motion: Motion) -> bool {
+        self.decks[deck]
+            .iter()
+            .any(|spare| spare.shows(clip, motion))
+    }
+
     /// Stop every spare. Returns whether any was in use.
     pub fn release(&mut self) -> bool {
         let mut used = false;
+        self.scenes.clear();
         for spare in self.decks.iter_mut().flatten() {
             used |= spare.reading.is_some();
             spare.release();
@@ -289,14 +446,17 @@ impl LiveShots {
         pool: &MediaPool,
         motion: Motion,
         ready: [bool; 4],
+        mut nested: impl FnMut(u64) -> Option<NestedScene>,
         mut upload: impl FnMut(usize, usize, RgbaFrame),
     ) -> Option<String> {
         let mut problem = None;
         for (deck, spares) in self.decks.iter_mut().enumerate() {
             let shown = sequence.playable_on_deck(deck as u8, motion.frame);
-            let covered = !ready[deck]
-                && shown
-                    .is_some_and(|clip| spares.iter().any(|spare| spare.shows(clip.id, motion)));
+            // No decoder of the deck's ever shows a nested sequence.
+            let covered = shown.is_some_and(|clip| {
+                clip.nested().is_some()
+                    || !ready[deck] && spares.iter().any(|spare| spare.shows(clip.id, motion))
+            });
             let wants = wants(sequence, deck as u8, motion, covered);
             let holds =
                 |spare: &Spare, id: u64| spare.reading.as_ref().is_some_and(|now| now.clip == id);
@@ -306,7 +466,14 @@ impl LiveShots {
                 }
             }
             for (id, at) in wants {
-                let Some((reading, time, seek_to)) = source(sequence, pool, id, at) else {
+                let scenes = &mut self.scenes;
+                let mut nested = |id: u64| {
+                    if let Entry::Vacant(scene) = scenes.entry(id) {
+                        scene.insert(nested(id)?);
+                    }
+                    scenes.get(&id).cloned()
+                };
+                let Some((reading, wanted)) = source(sequence, pool, &mut nested, id, at) else {
                     continue;
                 };
                 let Some(spare) = spares
@@ -316,7 +483,7 @@ impl LiveShots {
                 else {
                     continue;
                 };
-                spares[spare].read(reading, at, time, seek_to, motion.rate < 0.0);
+                spares[spare].read(reading, at, wanted, motion.rate < 0.0);
             }
             for (index, spare) in spares.iter_mut().enumerate() {
                 match spare.due(motion) {
@@ -361,7 +528,7 @@ impl LiveShots {
             let Some(clip) = active[deck].and_then(|id| sequence.clip(id)) else {
                 continue;
             };
-            let shown = if ready[deck] {
+            let shown = if ready[deck] && clip.kind.is_media() {
                 0
             } else {
                 spare(deck, clip.id).unwrap_or(0)
@@ -394,10 +561,22 @@ impl LiveShots {
 fn source(
     sequence: &ShowSequence,
     pool: &MediaPool,
+    nested: &mut dyn FnMut(u64) -> Option<NestedScene>,
     id: u64,
     frame: u64,
-) -> Option<(Reading, MediaTime, MediaTime)> {
+) -> Option<(Reading, Wanted)> {
     let clip = sequence.clip(id)?;
+    if let Some(inner) = clip.nested() {
+        let scene = nested(inner)?;
+        let at = clip.source_frame(frame as i64 - clip.start as i64)?;
+        let at = sequence.rate().convert(at, scene.scene.sequence.rate());
+        let reading = Reading {
+            clip: id,
+            source: Source::Sequence(inner),
+            still: false,
+        };
+        return Some((reading, Wanted::Nested(scene, at)));
+    }
     let asset = pool.get(clip.asset)?;
     let movie = asset.movie.as_ref()?;
     if virtual_media::is_audio_only(movie) {
@@ -412,11 +591,11 @@ fn source(
     let time = sequence.rate().time(at).ok()?;
     let reading = Reading {
         clip: id,
-        path: movie.path.clone(),
+        source: Source::File(movie.path.clone()),
         still,
     };
     let seek_to = movie.keyframes.nearest_preceding(time).unwrap_or(time);
-    Some((reading, time, seek_to))
+    Some((reading, Wanted::File(time, seek_to)))
 }
 
 impl crate::State {
@@ -456,12 +635,35 @@ impl crate::State {
             self.compositor.prepare_crossings(&self.gpu.device);
         }
         let (motion, ready) = (self.sequence_motion(), self.decks_ready());
+        let nests = self
+            .ui
+            .sequence
+            .clips
+            .iter()
+            .any(|clip| clip.nested().is_some());
+        // Built once a sequence comes up, not while its media is still read.
+        let scene = (nests && !self.ui.media_pool.loading()).then(|| self.render_scene());
+        let extent = self.ui.composition_extent;
+        let nested = |id: u64| {
+            let scene = scene.as_ref()?;
+            let sequence = virtual_core::sequence::find_sequence(&scene.others, id)?.clone();
+            Some(NestedScene {
+                scene: Arc::new(RenderScene {
+                    sequence,
+                    others: Arc::clone(&scene.others),
+                    media: Arc::clone(&scene.media),
+                    look: crate::sequence_render::nested_look(scene.look.manifests.clone()),
+                }),
+                extent,
+            })
+        };
         let (compositor, gpu) = (&mut self.compositor, &self.gpu);
         let problem = self.live_shots.update(
             &self.ui.sequence,
             &self.ui.media_pool,
             motion,
             ready,
+            nested,
             |deck, picture, frame| {
                 if let Err(error) = compositor.upload_picture(
                     &gpu.device,
@@ -623,9 +825,16 @@ mod tests {
             let motion = at(frame, 1.0);
             let active = [Some(if frame < 100 { 1 } else { 2 }), None, None, None];
             let ready = [!(100..105).contains(&frame), false, false, false];
-            let problem = shots.update(&sequence, &pool, motion, ready, |deck, picture, image| {
-                held[deck][picture] = Some([image.data[0] / 2, image.data[2]]);
-            });
+            let problem = shots.update(
+                &sequence,
+                &pool,
+                motion,
+                ready,
+                |_| None,
+                |deck, picture, image| {
+                    held[deck][picture] = Some([image.data[0] / 2, image.data[2]]);
+                },
+            );
             assert_eq!(problem, None);
             let pictures = shots.pictures(&sequence, motion, active, ready, 2);
             assert_eq!(pictures[1..], [DeckPictures::default(); 3]);
@@ -671,7 +880,7 @@ mod tests {
             let active = [Some(1), None, None, None];
             loop {
                 let motion = at(98, 0.0);
-                let problem = shots.update(&sequence, pool, motion, ready, |_, _, _| {});
+                let problem = shots.update(&sequence, pool, motion, ready, |_| None, |_, _, _| {});
                 let pictures = shots.pictures(&sequence, motion, active, ready, 2);
                 if problem.is_some() || pictures[0].crossing.is_some() {
                     return (problem, pictures[0].crossing);
@@ -706,7 +915,7 @@ mod tests {
             shots.decks[usize::from(deck)][0] = Spare {
                 reading: Some(Reading {
                     clip: id + 1,
-                    path: PathBuf::new(),
+                    source: Source::File(PathBuf::new()),
                     still: false,
                 }),
                 shown: Some(48),
@@ -740,5 +949,76 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_nested_sequence_is_drawn_ahead_and_covers_its_deck() {
+        let mut nest = clip(1, 0, 0, 10, 100, 0);
+        nest.kind = virtual_core::sequence::ClipKind::Sequence(5);
+        let sequence = ShowSequence {
+            clips: vec![nest],
+            ..Default::default()
+        };
+        // Wanted before it starts, and all the while it is on screen.
+        assert_eq!(wants(&sequence, 0, at(0, 1.0), false), [(1, 10)]);
+        assert_eq!(wants(&sequence, 0, at(20, 1.0), true), [(1, 21)]);
+        let mut layer = sequence.clone();
+        layer.clips[0].kind = virtual_core::sequence::ClipKind::Adjustment;
+        assert_eq!(wants(&layer, 0, at(0, 1.0), false), []);
+        assert_eq!(wants(&layer, 0, at(20, 1.0), true), []);
+
+        let dir = std::env::temp_dir().join(format!("virtual-live-nest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = movie(&dir, "in.mkv", 64, 125);
+        let probed = virtual_media::probe_movie(&path).unwrap();
+        let scene = NestedScene {
+            scene: Arc::new(RenderScene {
+                sequence: ShowSequence {
+                    id: 5,
+                    clips: vec![clip(1, 0, 1, 0, 100, 20)],
+                    ..Default::default()
+                },
+                media: Arc::new([(1, (path, Some(probed)))].into()),
+                look: crate::sequence_render::nested_look(Vec::new()),
+                ..Default::default()
+            }),
+            extent: [32, 24],
+        };
+        if SequenceRenderer::new([32, 24], &[]).is_err() {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        }
+        let pool = MediaPool::default();
+        let mut shots = LiveShots::default();
+        let motion = at(30, 0.0);
+        let mut seen = None;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // The deck says it is ready: that is its own player, not this clip.
+        while seen.is_none() {
+            assert!(Instant::now() < deadline, "no picture");
+            let problem = shots.update(
+                &sequence,
+                &pool,
+                motion,
+                [true; 4],
+                |id| (id == 5).then(|| scene.clone()),
+                |deck, picture, image| seen = Some((deck, picture, image.data[0], image.data[2])),
+            );
+            assert_eq!(problem, None);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (deck, picture, red, blue) = seen.unwrap();
+        assert_eq!((deck, picture), (0, 1));
+        // Frame 30 of the timeline is 20 frames in, on source frame 40.
+        assert!(
+            red.abs_diff(80) <= 2 && blue.abs_diff(64) <= 2,
+            "{red} {blue}"
+        );
+        assert!(shots.shows(0, 1, motion));
+        let active = [Some(1), None, None, None];
+        let pictures = shots.pictures(&sequence, motion, active, [true; 4], 2);
+        assert_eq!(pictures[0].shown, 1);
+        assert!(shots.release());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

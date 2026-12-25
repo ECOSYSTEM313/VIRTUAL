@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use virtual_media::{RgbaFrame, VideoFramePayload};
 use virtual_render::{
-    DeckEffects, DeckPackageSlot, EffectParameterValue, FourDeckCompositor, MixerParams,
-    PROGRAM_FORMAT, ProgramReadback, ScreenColorFinder, load_effect_package,
+    CleanPlateTaker, DeckEffects, DeckPackageSlot, DeckTransform, EffectParameterValue,
+    FourDeckCompositor, MixerParams, PROGRAM_FORMAT, ProgramReadback, ScreenColorFinder, Still,
+    load_effect_package,
 };
 
 const EXTENT: [u32; 2] = [480, 270];
@@ -32,6 +33,8 @@ mod reference {
         pub spill: f32,
         pub keep_light: f32,
         pub edge_repair: f32,
+        pub plate: [f32; 3],
+        pub ignore_shadows: f32,
     }
 
     impl Default for Key {
@@ -45,6 +48,8 @@ mod reference {
                 spill: 0.8,
                 keep_light: 0.0,
                 edge_repair: 0.0,
+                plate: [0.0; 3],
+                ignore_shadows: 0.5,
             }
         }
     }
@@ -92,6 +97,12 @@ mod reference {
                 (squares.sum::<f32>() / 3.0).sqrt()
             }
             2 => luma(color),
+            4 => {
+                let off: [f32; 3] = std::array::from_fn(|i| color[i] - key.plate[i]);
+                let [blue, red] = chroma(off);
+                blue.hypot(red)
+                    .hypot(luma(off) * (1.0 - key.ignore_shadows))
+            }
             _ => 1.0 - luma(color),
         };
         let matte = smoothstep(key.tolerance, key.tolerance + key.softness, away);
@@ -126,6 +137,13 @@ mod reference {
             let lost = (before - luma(out)) * key.keep_light;
             out = out.map(|value| (value + lost).clamp(0.0, 1.0));
         }
+        if key.method == 4 && matte > 0.02 && matte < 1.0 {
+            out = std::array::from_fn(|i| {
+                let (seen, behind) = (decode(color[i]), decode(key.plate[i]));
+                let subject = ((seen - (1.0 - matte) * behind) / matte).clamp(0.0, 1.0);
+                encode(seen + (subject - seen) * key.edge_repair)
+            });
+        }
         [out[0], out[1], out[2], pixel[3] * matte]
     }
 }
@@ -155,6 +173,15 @@ struct Studio {
     mixer: FourDeckCompositor,
     target: wgpu::Texture,
     readback: ProgramReadback,
+    plate: Option<std::path::PathBuf>,
+}
+
+impl Drop for Studio {
+    fn drop(&mut self) {
+        if let Some(plate) = &self.plate {
+            let _ = std::fs::remove_file(plate);
+        }
+    }
 }
 
 impl Studio {
@@ -202,6 +229,7 @@ impl Studio {
             mixer,
             target,
             readback,
+            plate: None,
         };
         studio.put(0, |_, _| [255; 4]);
         Some(studio)
@@ -221,6 +249,16 @@ impl Studio {
             .unwrap();
     }
 
+    /// Gives deck B a clean plate from a file.
+    fn set_plate(&mut self, still: &Still) {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("virtual-keying-plate-{}-{next}.png", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        still.write_png(&path).unwrap();
+        self.plate = Some(path);
+    }
+
     /// The mix, as encoded RGB per pixel.
     fn draw(&mut self, wet: f32, settings: Settings) -> Vec<[u8; 3]> {
         let mut slots: [DeckPackageSlot; 4] = std::array::from_fn(|_| DeckPackageSlot::default());
@@ -234,8 +272,13 @@ impl Studio {
                     value: *value,
                 })
                 .collect(),
+            files: virtual_graph::EffectFiles {
+                picture: self.plate.clone(),
+                lut: None,
+            },
             ..DeckPackageSlot::default()
         };
+        self.mixer.load_effect_files(&slots);
         let params = MixerParams {
             levels: [1.0, 1.0, 0.0, 0.0],
             output_aspect: EXTENT[0] as f32 / EXTENT[1] as f32,
@@ -383,6 +426,160 @@ fn the_shader_agrees_with_the_formulas_on_every_color() {
             }
         }
         assert!(stepped < 144, "{name}: {stepped} of 14400 colors are off");
+    }
+}
+
+fn still(color: impl Fn(u32, u32) -> [u8; 4]) -> Still {
+    let pixels = (0..EXTENT[1]).flat_map(|y| (0..EXTENT[0]).map(move |x| (x, y)));
+    Still {
+        extent: EXTENT,
+        rgba: pixels.flat_map(|(x, y)| color(x, y)).collect(),
+    }
+}
+
+#[test]
+fn a_clean_plate_keys_every_color_as_the_formula_does() {
+    let Some(mut studio) = Studio::new() else {
+        return;
+    };
+    // The plate has the same colors in another order, two rows further down
+    // and with some in the same place.
+    let plate = |x: u32, y: u32| {
+        let down = if (x / 3).is_multiple_of(2) { 0 } else { 6 };
+        let [r, g, b, _] = color_chart(x, (y + down) % EXTENT[1]);
+        [r, g, b, 255]
+    };
+    studio.put(1, color_chart);
+    // Without a plate nothing is known to be background.
+    let settings = [
+        ("method", 4.0),
+        ("tolerance", 0.03),
+        ("softness", 0.1),
+        ("edge-repair", 1.0),
+        ("ignore-shadows", 0.7),
+    ];
+    let kept = studio.draw(1.0, &settings);
+    assert_eq!(at(&kept, 7, 100)[1], color_chart(7, 100)[1]);
+    studio.set_plate(&still(plate));
+    let drawn = studio.draw(1.0, &settings);
+    let (mut gone, mut off) = (0, 0);
+    for y in (1..EXTENT[1]).step_by(3) {
+        for x in (1..EXTENT[0]).step_by(3) {
+            let source = color_chart(x, y).map(|value| f32::from(value) / 255.0);
+            let [r, g, b, _] = plate(x, y).map(|value| f32::from(value) / 255.0);
+            let key = reference::Key {
+                method: 4,
+                tolerance: 0.03,
+                softness: 0.1,
+                edge_repair: 1.0,
+                plate: [r, g, b],
+                ignore_shadows: 0.7,
+                ..reference::Key::default()
+            };
+            let keyed = reference::key(source, &key);
+            gone += u32::from(keyed[3] == 0.0);
+            let got = at(&drawn, x, y).map(|v| reference::decode(f32::from(v) / 255.0));
+            off += u32::from((0..3).any(|i| {
+                let want = reference::decode(keyed[i]) * keyed[3] + 1.0 - keyed[3];
+                (want - got[i]).abs() > 6.0 / 255.0
+            }));
+        }
+    }
+    assert!((5000..14000).contains(&gone), "{gone} colors were removed");
+    assert!(off < 60, "{off} of 14400 colors are off");
+}
+
+#[test]
+fn a_taken_plate_removes_the_room_and_keeps_who_walks_in() {
+    let Some(mut studio) = Studio::new() else {
+        return;
+    };
+    let room = |x: u32, y: u32, grain: u32| {
+        let noise = ((x * 7 + y * 13 + grain * 29).wrapping_mul(2_654_435_761) >> 29) as u8;
+        [
+            (60 + x / 6) as u8 + noise,
+            (90 + y / 3) as u8 + noise,
+            110 + noise,
+            255,
+        ]
+    };
+    let mut taker = CleanPlateTaker::new(&studio.device, EXTENT, 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut grain = 0;
+    let plate = loop {
+        grain += 1;
+        studio.put(1, |x, y| room(x, y, grain));
+        let still = taker.collect(
+            &studio.device,
+            &studio.queue,
+            &mut studio.mixer,
+            DeckEffects::default(),
+            DeckTransform::default(),
+            0.0,
+        );
+        if let Some(still) = still {
+            break still;
+        }
+        assert!(Instant::now() < deadline, "no plate");
+    };
+    assert_eq!(plate.extent, EXTENT);
+    let middle = &plate.rgba[(135 * EXTENT[0] as usize + 240) * 4..][..4];
+    assert!(middle[0].abs_diff(104) <= 2, "averaged: {middle:?}");
+    studio.set_plate(&plate);
+    studio.put(1, |x, y| match (x, y) {
+        (200..=280, 80..) => [180, 130, 110, 255],
+        // A shadow on the wall.
+        (290..=330, 100..) => room(x, y, 3).map(|v| (f32::from(v) * 0.9) as u8),
+        _ => room(x, y, 3),
+    });
+    let look = load_effect_package(package_path()).unwrap();
+    let look = look.manifest.presets.iter().find(|p| p.id == "clean-plate");
+    let mut settings: Vec<(&str, f32)> = look
+        .unwrap()
+        .values
+        .iter()
+        .map(|(id, value)| (id.as_str(), *value))
+        .collect();
+    settings.push(("view", 2.0));
+    let matte = studio.draw(1.0, &settings);
+    for (x, y) in [(40, 40), (440, 200), (100, 250), (310, 200)] {
+        assert_eq!(at(&matte, x, y), [0; 3], "room at {x}, {y}");
+    }
+    for (x, y) in [(240, 100), (210, 260), (270, 180)] {
+        assert_eq!(at(&matte, x, y), [255; 3], "person at {x}, {y}");
+    }
+}
+
+#[test]
+fn the_background_wraps_around_the_edge_and_nowhere_else() {
+    let Some(mut studio) = Studio::new() else {
+        return;
+    };
+    // Warm light on the lower half of the backdrop only.
+    studio.put(0, |_, y| {
+        if y < EXTENT[1] / 2 {
+            [0, 0, 0, 255]
+        } else {
+            [255, 128, 0, 255]
+        }
+    });
+    studio.put(1, |x, _| {
+        if x < EXTENT[0] / 2 {
+            [40, 40, 40, 255]
+        } else {
+            [0, 255, 0, 255]
+        }
+    });
+    let plain = studio.draw(1.0, &[]);
+    let wrapped = studio.draw(1.0, &[("wrap", 1.0), ("wrap-width", 40.0)]);
+    let edge = EXTENT[0] / 2 - 2;
+    let low = at(&wrapped, edge, 220);
+    assert!(low[0] > 120 && low[1] > 55 && low[2] <= 42, "{low:?}");
+    // Ten pixels here are the width asked for.
+    let falling = [2, 5, 8].map(|inside| at(&wrapped, EXTENT[0] / 2 - inside, 220)[0]);
+    assert!(falling.is_sorted_by(|a, b| a > b), "{falling:?}");
+    for (x, y) in [(edge, 40), (EXTENT[0] / 2 - 13, 220), (30, 220), (400, 220)] {
+        assert_eq!(at(&wrapped, x, y), at(&plain, x, y), "at {x}, {y}");
     }
 }
 
@@ -638,21 +835,24 @@ fn draw_a_sheet() {
         values
     };
     let mut cells = Vec::new();
-    for (id, view) in [
-        ("green-screen", 4.0),
-        ("green-screen", 1.0),
-        ("green-screen", 2.0),
-        ("green-screen", 0.0),
-        ("fine-edges", 0.0),
-        ("hard-edge", 0.0),
+    for (id, view, wrap) in [
+        ("green-screen", 4.0, 0.0),
+        ("green-screen", 1.0, 0.0),
+        ("green-screen", 2.0, 0.0),
+        ("green-screen", 0.0, 0.0),
+        ("fine-edges", 0.0, 0.0),
+        ("hard-edge", 0.0, 0.0),
+        ("fine-edges", 0.0, 0.4),
+        ("fine-edges", 0.0, 1.0),
+        ("hard-edge", 0.0, 1.0),
     ] {
         let mut settings = look(id);
-        settings.push(("view".to_owned(), view));
+        settings.extend([("view".to_owned(), view), ("wrap".to_owned(), wrap)]);
         let settings: Vec<_> = settings.iter().map(|(id, v)| (id.as_str(), *v)).collect();
         cells.push(studio.draw(1.0, &settings));
     }
-    let mut sheet = format!("P6 {} {} 255\n", EXTENT[0] * 3, EXTENT[1] * 2).into_bytes();
-    for row in 0..EXTENT[1] * 2 {
+    let mut sheet = format!("P6 {} {} 255\n", EXTENT[0] * 3, EXTENT[1] * 3).into_bytes();
+    for row in 0..EXTENT[1] * 3 {
         for column in 0..3 {
             let cell = &cells[(row / EXTENT[1] * 3 + column) as usize];
             for x in 0..EXTENT[0] {

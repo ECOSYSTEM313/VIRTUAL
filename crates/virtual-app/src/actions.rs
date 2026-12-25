@@ -204,9 +204,22 @@ impl State {
                         self.master_effect_processor.reload_status().to_owned();
                 }
                 ui::UiAction::RefreshEffectRegistry => self.refresh_effect_registry(),
-                ui::UiAction::FindScreenColor(deck) => {
-                    self.ui.screen_color_notes[deck.index()].clear();
-                    self.screen_color_wanted = Some(deck);
+                ui::UiAction::FindScreenColor(place) => {
+                    if let Some(deck) = place.deck() {
+                        self.ui.keying_notes[deck.index()].clear();
+                        self.screen_color_wanted = Some(place);
+                    }
+                }
+                ui::UiAction::TakeCleanPlate(place) => self.take_clean_plate(place),
+                ui::UiAction::ChooseEffectFile(place, kind) => {
+                    self.choose_effect_file(place, kind, now);
+                }
+                ui::UiAction::EditNodes(deck) => {
+                    self.mixer.select(deck);
+                    self.ui.workspace = ui::Workspace::Nodes;
+                }
+                ui::UiAction::ClearEffectFile(place, kind) => {
+                    self.change_structure(now, |ui| ui.set_effect_file(place, kind, None));
                 }
                 ui::UiAction::RefreshDisplays => self.refresh_output_displays(),
                 ui::UiAction::RecoverProject => {

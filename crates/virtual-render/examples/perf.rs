@@ -480,7 +480,7 @@ fn run(gpu: &Gpu, args: &Args) -> Report {
     let mut compositor = FourDeckCompositor::new(&gpu.device, &gpu.queue, PROGRAM_FORMAT);
     compositor.set_output_extent(&gpu.device, extent);
     let program = ProgramTarget::new(&gpu.device, extent);
-    let mut master = MasterEffectProcessor::new(&gpu.device, &program);
+    let mut master = MasterEffectProcessor::new(&gpu.device, &gpu.queue, &program);
     let chain = args.master.chain();
     let deck_packages = if let Some(id) = &args.deck_package {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

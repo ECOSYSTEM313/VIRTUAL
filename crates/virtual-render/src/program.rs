@@ -10,10 +10,14 @@ use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
 use virtual_core::{AUDIO_MOD_SOURCES, effect_parameter_key};
+use virtual_graph::EffectFiles;
 
+use crate::deck_effect::{HAS_LUT, HAS_PICTURE, lut_layout_entry, used_files};
+use crate::effect_files::FileStore;
 use crate::{
-    EffectHistoryResource, EffectManifest, EffectPackageAbi, EffectPackageRole,
-    EffectPackageTarget, EffectParameterSchema, ValidatedEffectPackage, load_effect_package,
+    EffectFileKind, EffectFileStatus, EffectHistoryResource, EffectManifest, EffectPackageAbi,
+    EffectPackageRole, EffectPackageTarget, EffectParameterSchema, EffectResourceSchema,
+    ValidatedEffectPackage, load_effect_package,
     mixer::{LfoShaping, LfoWaveform, MODULATION_SOURCES, lfo_cycle, modulation_sources},
 };
 
@@ -186,6 +190,8 @@ pub struct MasterEffectSlot {
     pub feedback: f32,
     pub package_id: String,
     pub parameters: Vec<EffectParameterValue>,
+    /// What the package reads from disk.
+    pub files: EffectFiles,
 }
 
 impl Default for MasterEffectSlot {
@@ -198,6 +204,7 @@ impl Default for MasterEffectSlot {
             feedback: 0.85,
             package_id: String::new(),
             parameters: Vec::new(),
+            files: EffectFiles::default(),
         }
     }
 }
@@ -218,7 +225,7 @@ impl MasterEffectSlot {
         self.parameters.truncate(EFFECT_PARAMETER_CAPACITY);
     }
 
-    fn active(&self) -> bool {
+    pub fn active(&self) -> bool {
         if self.bypassed || self.mix <= 0.0001 {
             return false;
         }
@@ -374,7 +381,8 @@ struct MasterEffectGlobals {
     deck_index: u32,
     source_extent: [u32; 2],
     composition_extent: [u32; 2],
-    _resource_padding: [u32; 2],
+    resources: u32,
+    _padding: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -391,6 +399,8 @@ struct CustomPassContext<'a> {
 struct MasterEffectPass {
     bind_group: wgpu::BindGroup,
     globals: wgpu::Buffer,
+    /// Bindings 1, 2, 4 and 5.
+    views: [wgpu::TextureView; 4],
 }
 
 enum EffectReloadCommand {
@@ -414,7 +424,7 @@ struct CompiledEffectPipeline {
     name: String,
     role: EffectPackageRole,
     parameters: Vec<EffectParameterSchema>,
-    history: EffectHistoryResource,
+    resources: EffectResourceSchema,
     fingerprint: u64,
 }
 
@@ -490,17 +500,21 @@ pub struct MasterEffectProcessor {
     reload_worker: EffectReloadWorker,
     reload_status: String,
     reload_errors: HashMap<PathBuf, EffectReloadDiagnostic>,
+    device: wgpu::Device,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    files: FileStore,
 }
 
 struct RegisteredEffectPipeline {
     manifest_path: PathBuf,
     pipelines: Vec<wgpu::RenderPipeline>,
     parameters: Vec<EffectParameterSchema>,
-    history: EffectHistoryResource,
+    resources: EffectResourceSchema,
 }
 
 impl MasterEffectProcessor {
-    pub fn new(device: &wgpu::Device, program: &ProgramTarget) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, program: &ProgramTarget) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("virtual-master-effects"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/master_effects.wgsl").into()),
@@ -523,6 +537,11 @@ impl MasterEffectProcessor {
                 },
                 texture_layout_entry(4),
                 texture_layout_entry(5),
+                // What `deck-v1` packages may read on a deck. Nothing lies
+                // under the program.
+                texture_layout_entry(6),
+                texture_layout_entry(7),
+                lut_layout_entry(8),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -547,6 +566,7 @@ impl MasterEffectProcessor {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
+        let files = FileStore::new(device, queue);
         let make_pass = |label,
                          original: &wgpu::TextureView,
                          effect: &wgpu::TextureView,
@@ -557,27 +577,25 @@ impl MasterEffectProcessor {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                    texture_entry(1, original),
-                    texture_entry(2, effect),
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: globals.as_entire_binding(),
-                    },
-                    texture_entry(4, &program.history_view),
-                    texture_entry(5, custom_history),
-                ],
-            });
+            let views = [
+                original.clone(),
+                effect.clone(),
+                program.history_view.clone(),
+                custom_history.clone(),
+            ];
+            let bind_group = master_bind_group(
+                device,
+                &layout,
+                &sampler,
+                &globals,
+                &views,
+                &files.no_picture,
+                &files.no_lut,
+            );
             MasterEffectPass {
                 bind_group,
                 globals,
+                views,
             }
         };
         let passes = [
@@ -621,6 +639,10 @@ impl MasterEffectProcessor {
             reload_worker,
             reload_status: "Built-in master effect pipeline".to_owned(),
             reload_errors: HashMap::new(),
+            device: device.clone(),
+            layout,
+            sampler,
+            files,
         }
     }
 
@@ -718,7 +740,7 @@ impl MasterEffectProcessor {
                                 manifest_path: path.clone(),
                                 pipelines: compiled.pipelines,
                                 parameters: compiled.parameters,
-                                history: compiled.history,
+                                resources: compiled.resources,
                             },
                         );
                         self.custom_history_valid = [false; MASTER_EFFECT_SLOTS];
@@ -877,6 +899,12 @@ impl MasterEffectProcessor {
         audio: [f32; AUDIO_MOD_SOURCES],
     ) {
         let modulation_sources = modulation.source_values(time_seconds, beat_position, audio);
+        self.files.advance();
+        for slot in chain.slots.iter().filter(|slot| slot.active()) {
+            if let Some(effect) = self.custom_pipelines.get(&slot.package_id) {
+                self.files.want(&used_files(&slot.files, &effect.resources));
+            }
+        }
         let feedback_active = chain
             .slots
             .iter()
@@ -942,7 +970,7 @@ impl MasterEffectProcessor {
                 MasterEffectKind::Custom if slot.active() => {
                     if let Some(effect) = self.custom_pipelines.get(&slot.package_id) {
                         let uses_history =
-                            effect.history == EffectHistoryResource::PreviousSlotOutput;
+                            effect.resources.history == EffectHistoryResource::PreviousSlotOutput;
                         let history_identity =
                             effect_parameter_key(&slot.package_id, "previous-slot-output");
                         if self.custom_history_identity[index] != history_identity {
@@ -988,13 +1016,14 @@ impl MasterEffectProcessor {
                                 history_valid,
                             },
                         );
-                        self.draw_pass_with_pipeline(
+                        self.draw_pass_with_files(
                             queue,
                             encoder,
                             vertical,
                             targets[index].1,
                             globals,
-                            &effect.pipelines[final_pass],
+                            effect,
+                            slot,
                         );
                         if uses_history {
                             encoder.copy_texture_to_texture(
@@ -1101,7 +1130,8 @@ impl MasterEffectProcessor {
             deck_index: u32::MAX,
             source_extent: self.extent,
             composition_extent: self.extent,
-            _resource_padding: [0; 2],
+            resources: 0,
+            _padding: 0,
         }
     }
 
@@ -1146,6 +1176,67 @@ impl MasterEffectProcessor {
         self.draw_pass_with_pipeline(queue, encoder, pass_index, target, globals, &self.pipeline);
     }
 
+    /// The last pass of a package, which may read files.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pass_with_files(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        pass_index: usize,
+        target: &wgpu::TextureView,
+        mut globals: MasterEffectGlobals,
+        effect: &RegisteredEffectPipeline,
+        slot: &MasterEffectSlot,
+    ) {
+        let used = used_files(&slot.files, &effect.resources);
+        let picture = self
+            .files
+            .view(EffectFileKind::Picture, used.picture.as_ref());
+        let lut = self.files.view(EffectFileKind::Lut, used.lut.as_ref());
+        let state = &self.passes[pass_index];
+        let with_files = (picture.is_some() || lut.is_some()).then(|| {
+            master_bind_group(
+                &self.device,
+                &self.layout,
+                &self.sampler,
+                &state.globals,
+                &state.views,
+                picture.unwrap_or(&self.files.no_picture),
+                lut.unwrap_or(&self.files.no_lut),
+            )
+        });
+        globals.resources =
+            HAS_PICTURE * u32::from(picture.is_some()) + HAS_LUT * u32::from(lut.is_some());
+        self.draw_bound(
+            queue,
+            encoder,
+            state,
+            with_files.as_ref().unwrap_or(&state.bind_group),
+            target,
+            globals,
+            &effect.pipelines[effect.pipelines.len() - 1],
+        );
+    }
+
+    pub fn effect_file_status(
+        &self,
+        kind: EffectFileKind,
+        path: &Path,
+    ) -> Option<&EffectFileStatus> {
+        self.files.status(kind, path)
+    }
+
+    /// Wait until the files these effects read are loaded, or known not to
+    /// load. For renders that must not start without them.
+    pub fn load_effect_files(&mut self, chain: &MasterEffectChain) {
+        for slot in chain.slots.iter().filter(|slot| slot.active()) {
+            if let Some(effect) = self.custom_pipelines.get(&slot.package_id) {
+                self.files.want(&used_files(&slot.files, &effect.resources));
+            }
+        }
+        self.files.finish_loading();
+    }
+
     fn draw_pass_with_pipeline(
         &self,
         queue: &wgpu::Queue,
@@ -1155,8 +1246,30 @@ impl MasterEffectProcessor {
         globals: MasterEffectGlobals,
         pipeline: &wgpu::RenderPipeline,
     ) {
-        let pass_state = &self.passes[pass_index];
-        queue.write_buffer(&pass_state.globals, 0, bytemuck::bytes_of(&globals));
+        let state = &self.passes[pass_index];
+        self.draw_bound(
+            queue,
+            encoder,
+            state,
+            &state.bind_group,
+            target,
+            globals,
+            pipeline,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bound(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        state: &MasterEffectPass,
+        bind_group: &wgpu::BindGroup,
+        target: &wgpu::TextureView,
+        globals: MasterEffectGlobals,
+        pipeline: &wgpu::RenderPipeline,
+    ) {
+        queue.write_buffer(&state.globals, 0, bytemuck::bytes_of(&globals));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("virtual-master-effect-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1174,9 +1287,42 @@ impl MasterEffectProcessor {
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &pass_state.bind_group, &[]);
+        pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+fn master_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    globals: &wgpu::Buffer,
+    views: &[wgpu::TextureView; 4],
+    picture: &wgpu::TextureView,
+    lut: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("virtual-master-effects-bind-group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            texture_entry(1, &views[0]),
+            texture_entry(2, &views[1]),
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: globals.as_entire_binding(),
+            },
+            texture_entry(4, &views[2]),
+            texture_entry(5, &views[3]),
+            // Nothing lies under the program, and `HAS_BELOW` stays off.
+            texture_entry(6, picture),
+            texture_entry(7, picture),
+            texture_entry(8, lut),
+        ],
+    })
 }
 
 fn modulated_parameter_value(
@@ -1336,7 +1482,7 @@ fn compile_validated_effect_package(
         name: package.manifest.name,
         role: package.manifest.role,
         parameters: package.manifest.parameters,
-        history: package.manifest.resources.history,
+        resources: package.manifest.resources,
         fingerprint: package.fingerprint,
     })
 }

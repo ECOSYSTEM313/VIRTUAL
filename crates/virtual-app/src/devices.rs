@@ -974,6 +974,13 @@ fn command_for_control(update: ControlUpdate) -> Option<CommandOperation> {
 /// and controller assignments use the stable parameter identity.
 fn effect_control_range(ui: &crate::ui::UiState, target: ControlTarget) -> Option<[f32; 2]> {
     let (package_id, key, packages) = match target {
+        ControlTarget::DeckEffectParameter {
+            deck,
+            parameter_key,
+        } => {
+            let parameter = ui.deck_parameter(usize::from(deck), parameter_key)?;
+            return Some([parameter.minimum, parameter.maximum]);
+        }
         ControlTarget::MasterEffectParameter {
             slot,
             parameter_key,
@@ -981,14 +988,6 @@ fn effect_control_range(ui: &crate::ui::UiState, target: ControlTarget) -> Optio
             &ui.master_effects.slots.get(slot as usize)?.package_id,
             parameter_key,
             &ui.effect_packages,
-        ),
-        ControlTarget::DeckEffectParameter {
-            deck,
-            parameter_key,
-        } => (
-            &ui.deck_packages.get(deck as usize)?.package_id,
-            parameter_key,
-            &ui.deck_effect_packages,
         ),
         _ => return None,
     };

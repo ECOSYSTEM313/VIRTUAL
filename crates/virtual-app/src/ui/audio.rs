@@ -836,18 +836,12 @@ fn draw_response(ui: &mut egui::Ui, state: &mut UiState, context: &AudioPanelCon
 fn mappable_targets(state: &UiState) -> Vec<(ControlTarget, String)> {
     let mut targets = super::midi::midi_targets();
     for (deck, slot) in state.deck_packages.iter().enumerate() {
-        if let Some(package) = state
-            .deck_effect_packages
-            .iter()
-            .find(|package| package.id == slot.package_id)
-        {
-            targets.extend(package.parameters.iter().map(|parameter| {
-                ControlTarget::DeckEffectParameter {
-                    deck: deck as u8,
-                    parameter_key: effect_parameter_key(&package.id, &parameter.id),
-                }
-            }));
-        }
+        targets.extend(state.deck_parameters(deck).iter().map(|parameter| {
+            ControlTarget::DeckEffectParameter {
+                deck: deck as u8,
+                parameter_key: effect_parameter_key(&slot.package_id, &parameter.id),
+            }
+        }));
     }
     for (index, slot) in state.master_effects.slots.iter().enumerate() {
         if slot.kind != MasterEffectKind::Custom {

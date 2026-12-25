@@ -1,0 +1,407 @@
+{
+  "format": "virtual-effect",
+  "version": 2,
+  "id": "color-studio",
+  "name": "Color Studio",
+  "description": "Grade a picture: exposure, white balance, contrast, color wheels for shadows, middle and highlights, and a .cube lookup table.",
+  "role": "effect",
+  "targets": [
+    "deck",
+    "master"
+  ],
+  "abi": "deck-v1",
+  "shader": "color_studio.wgsl",
+  "vertex_entry": "vs_main",
+  "fragment_entry": "fs_main",
+  "resources": {
+    "lut": {
+      "label": "Lookup table",
+      "description": "A .cube file from a grading program or camera maker. It is applied last, on the encoded picture."
+    }
+  },
+  "parameters": [
+    {
+      "id": "exposure",
+      "label": "Exposure",
+      "minimum": -4,
+      "maximum": 4,
+      "default": 0,
+      "group": "Basics"
+    },
+    {
+      "id": "temperature",
+      "label": "Temperature",
+      "minimum": -1,
+      "maximum": 1,
+      "default": 0,
+      "group": "Basics"
+    },
+    {
+      "id": "tint",
+      "label": "Tint",
+      "minimum": -1,
+      "maximum": 1,
+      "default": 0,
+      "group": "Basics"
+    },
+    {
+      "id": "contrast",
+      "label": "Contrast",
+      "minimum": 0,
+      "maximum": 2,
+      "default": 1,
+      "group": "Basics"
+    },
+    {
+      "id": "pivot",
+      "label": "Contrast pivot",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0.46,
+      "group": "Basics"
+    },
+    {
+      "id": "saturation",
+      "label": "Saturation",
+      "minimum": 0,
+      "maximum": 2,
+      "default": 1,
+      "group": "Basics"
+    },
+    {
+      "id": "vibrance",
+      "label": "Vibrance",
+      "minimum": -1,
+      "maximum": 1,
+      "default": 0,
+      "group": "Basics"
+    },
+    {
+      "id": "shadows",
+      "label": "Shadows",
+      "minimum": -1,
+      "maximum": 1,
+      "default": 0,
+      "group": "Basics"
+    },
+    {
+      "id": "highlights",
+      "label": "Highlights",
+      "minimum": -1,
+      "maximum": 1,
+      "default": 0,
+      "group": "Basics"
+    },
+    {
+      "id": "lift-red",
+      "label": "Lift red",
+      "minimum": -0.3,
+      "maximum": 0.3,
+      "default": 0,
+      "group": "Lift"
+    },
+    {
+      "id": "lift-green",
+      "label": "Lift green",
+      "minimum": -0.3,
+      "maximum": 0.3,
+      "default": 0,
+      "group": "Lift"
+    },
+    {
+      "id": "lift-blue",
+      "label": "Lift blue",
+      "minimum": -0.3,
+      "maximum": 0.3,
+      "default": 0,
+      "group": "Lift"
+    },
+    {
+      "id": "lift",
+      "label": "Lift level",
+      "minimum": -0.3,
+      "maximum": 0.3,
+      "default": 0,
+      "group": "Lift"
+    },
+    {
+      "id": "gamma-red",
+      "label": "Gamma red",
+      "minimum": -1,
+      "maximum": 1,
+      "default": 0,
+      "group": "Gamma"
+    },
+    {
+      "id": "gamma-green",
+      "label": "Gamma green",
+      "minimum": -1,
+      "maximum": 1,
+      "default": 0,
+      "group": "Gamma"
+    },
+    {
+      "id": "gamma-blue",
+      "label": "Gamma blue",
+      "minimum": -1,
+      "maximum": 1,
+      "default": 0,
+      "group": "Gamma"
+    },
+    {
+      "id": "gamma",
+      "label": "Gamma level",
+      "minimum": -1,
+      "maximum": 1,
+      "default": 0,
+      "group": "Gamma"
+    },
+    {
+      "id": "gain-red",
+      "label": "Gain red",
+      "minimum": -1,
+      "maximum": 1,
+      "default": 0,
+      "group": "Gain"
+    },
+    {
+      "id": "gain-green",
+      "label": "Gain green",
+      "minimum": -1,
+      "maximum": 1,
+      "default": 0,
+      "group": "Gain"
+    },
+    {
+      "id": "gain-blue",
+      "label": "Gain blue",
+      "minimum": -1,
+      "maximum": 1,
+      "default": 0,
+      "group": "Gain"
+    },
+    {
+      "id": "gain",
+      "label": "Gain level",
+      "minimum": -1,
+      "maximum": 1,
+      "default": 0,
+      "group": "Gain"
+    },
+    {
+      "id": "hue",
+      "label": "Hue",
+      "minimum": -0.5,
+      "maximum": 0.5,
+      "default": 0,
+      "group": "Look"
+    },
+    {
+      "id": "lut",
+      "label": "LUT amount",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 1,
+      "group": "Look"
+    }
+  ],
+  "wheels": [
+    {
+      "label": "Lift",
+      "red": "lift-red",
+      "green": "lift-green",
+      "blue": "lift-blue",
+      "level": "lift"
+    },
+    {
+      "label": "Gamma",
+      "red": "gamma-red",
+      "green": "gamma-green",
+      "blue": "gamma-blue",
+      "level": "gamma"
+    },
+    {
+      "label": "Gain",
+      "red": "gain-red",
+      "green": "gain-green",
+      "blue": "gain-blue",
+      "level": "gain"
+    }
+  ],
+  "presets": [
+    {
+      "id": "neutral",
+      "label": "Neutral",
+      "description": "Everything back to no change. The lookup table stays.",
+      "values": {
+        "exposure": 0,
+        "temperature": 0,
+        "tint": 0,
+        "contrast": 1,
+        "pivot": 0.46,
+        "saturation": 1,
+        "vibrance": 0,
+        "shadows": 0,
+        "highlights": 0,
+        "lift-red": 0,
+        "lift-green": 0,
+        "lift-blue": 0,
+        "lift": 0,
+        "gamma-red": 0,
+        "gamma-green": 0,
+        "gamma-blue": 0,
+        "gamma": 0,
+        "gain-red": 0,
+        "gain-green": 0,
+        "gain-blue": 0,
+        "gain": 0,
+        "hue": 0
+      }
+    },
+    {
+      "id": "warm-film",
+      "label": "Warm film",
+      "description": "Soft contrast, warm middle, slightly raised blacks.",
+      "values": {
+        "exposure": 0,
+        "temperature": 0.22,
+        "tint": 0,
+        "contrast": 1.08,
+        "pivot": 0.46,
+        "saturation": 0.92,
+        "vibrance": 0,
+        "shadows": 0,
+        "highlights": -0.35,
+        "lift-red": 0,
+        "lift-green": 0,
+        "lift-blue": 0.02,
+        "lift": 0.03,
+        "gamma-red": 0.06,
+        "gamma-green": 0,
+        "gamma-blue": -0.05,
+        "gamma": 0,
+        "gain-red": 0,
+        "gain-green": 0,
+        "gain-blue": 0,
+        "gain": 0,
+        "hue": 0
+      }
+    },
+    {
+      "id": "teal-orange",
+      "label": "Teal and orange",
+      "description": "Cool shadows against warm skin and lights.",
+      "values": {
+        "exposure": 0,
+        "temperature": 0,
+        "tint": 0,
+        "contrast": 1.12,
+        "pivot": 0.46,
+        "saturation": 1,
+        "vibrance": 0.25,
+        "shadows": 0,
+        "highlights": 0,
+        "lift-red": -0.03,
+        "lift-green": 0.01,
+        "lift-blue": 0.035,
+        "lift": 0,
+        "gamma-red": 0,
+        "gamma-green": 0,
+        "gamma-blue": 0,
+        "gamma": 0,
+        "gain-red": 0.12,
+        "gain-green": 0,
+        "gain-blue": -0.12,
+        "gain": 0,
+        "hue": 0
+      }
+    },
+    {
+      "id": "cold-night",
+      "label": "Cold night",
+      "description": "Day for night: darker, blue and thin in color.",
+      "values": {
+        "exposure": -0.9,
+        "temperature": -0.55,
+        "tint": 0,
+        "contrast": 1.1,
+        "pivot": 0.46,
+        "saturation": 0.7,
+        "vibrance": 0,
+        "shadows": -0.2,
+        "highlights": 0,
+        "lift-red": 0,
+        "lift-green": 0,
+        "lift-blue": 0,
+        "lift": 0,
+        "gamma-red": 0,
+        "gamma-green": 0,
+        "gamma-blue": 0,
+        "gamma": 0,
+        "gain-red": 0,
+        "gain-green": 0,
+        "gain-blue": 0,
+        "gain": 0,
+        "hue": 0
+      }
+    },
+    {
+      "id": "bleach",
+      "label": "Bleach bypass",
+      "description": "Hard contrast with most of the color gone.",
+      "values": {
+        "exposure": 0,
+        "temperature": 0,
+        "tint": 0,
+        "contrast": 1.35,
+        "pivot": 0.46,
+        "saturation": 0.42,
+        "vibrance": 0,
+        "shadows": -0.2,
+        "highlights": -0.25,
+        "lift-red": 0,
+        "lift-green": 0,
+        "lift-blue": 0,
+        "lift": 0,
+        "gamma-red": 0,
+        "gamma-green": 0,
+        "gamma-blue": 0,
+        "gamma": 0,
+        "gain-red": 0,
+        "gain-green": 0,
+        "gain-blue": 0,
+        "gain": 0,
+        "hue": 0
+      }
+    },
+    {
+      "id": "monochrome",
+      "label": "Black and white",
+      "description": "No color, a little more contrast.",
+      "values": {
+        "exposure": 0,
+        "temperature": 0,
+        "tint": 0,
+        "contrast": 1.12,
+        "pivot": 0.46,
+        "saturation": 0,
+        "vibrance": 0,
+        "shadows": 0,
+        "highlights": 0,
+        "lift-red": 0,
+        "lift-green": 0,
+        "lift-blue": 0,
+        "lift": 0,
+        "gamma-red": 0,
+        "gamma-green": 0,
+        "gamma-blue": 0,
+        "gamma": 0,
+        "gain-red": 0,
+        "gain-green": 0,
+        "gain-blue": 0,
+        "gain": 0,
+        "hue": 0
+      }
+    }
+  ]
+}

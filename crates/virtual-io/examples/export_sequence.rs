@@ -14,22 +14,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut project,
         project_path.parent().unwrap_or(std::path::Path::new(".")),
     );
-    let sources: Result<Vec<_>, String> = project
-        .sequence
-        .clips
+    // The files of the pool, by asset.
+    let sources: Vec<_> = project
+        .media
         .iter()
-        .map(|clip| {
-            project
-                .media
-                .iter()
-                .find(|asset| asset.id == clip.asset && !asset.path.as_os_str().is_empty())
-                .map(|asset| (clip.id, asset.path.clone()))
-                .ok_or_else(|| format!("Missing source for {}", clip.name))
-        })
+        .filter(|asset| !asset.path.as_os_str().is_empty())
+        .map(|asset| (asset.id, asset.path.clone()))
         .collect();
-    let sources = sources?;
-    virtual_media::validate_sequence_sources(&project.sequence, &sources)?;
-    export_sequence_otio(&output_path, &project.sequence, &sources)?;
+    let others = &project.other_sequences;
+    let nested = virtual_core::sequence::sequences_inside(&project.sequence, others);
+    for sequence in std::iter::once(&project.sequence).chain(nested) {
+        virtual_media::validate_sequence_sources(sequence, &sources)?;
+    }
+    export_sequence_otio(&output_path, &project.sequence, others, &sources)?;
     println!("Exported {}", output_path.display());
     Ok(())
 }

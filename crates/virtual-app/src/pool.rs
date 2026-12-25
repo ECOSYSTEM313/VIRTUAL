@@ -241,6 +241,13 @@ impl MediaPool {
             .map(|seconds| rate.frames_floor(seconds))
     }
 
+    /// Whether any file is still being read.
+    pub fn loading(&self) -> bool {
+        self.assets
+            .iter()
+            .any(|asset| asset.problem() == Some("loading"))
+    }
+
     /// Seconds of source each probed asset has. Stills hold as long as asked,
     /// so they are not listed.
     pub fn lengths(&self) -> std::collections::HashMap<u64, f64> {

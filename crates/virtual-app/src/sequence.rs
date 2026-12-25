@@ -2,6 +2,7 @@
 use crate::State;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use virtual_core::sequence::{ShowSequence, sequences_inside};
 use virtual_media::{DeckId, DeckState, EndMode};
 use virtual_session::{CommandOperation, CommandOrigin};
 
@@ -200,8 +201,22 @@ impl State {
         editor.was_playing = rolling;
         let desired: [Option<virtual_core::sequence::SequenceClip>; 4] =
             std::array::from_fn(|i| self.ui.sequence.playable_on_deck(i as u8, frame).cloned());
+        let motion = self.sequence_motion();
         for (i, clip) in desired.into_iter().enumerate() {
             let deck = DeckId::ALL[i];
+            // An adjustment layer or a nested sequence leaves the deck's own
+            // player alone: a nested one is drawn from the spare pictures and
+            // stays out of the mix until its first one is there.
+            if let Some(clip) = clip.as_ref().filter(|clip| !clip.kind.is_media()) {
+                self.transports[i].playing = false;
+                self.ui.session_editor.running[i] = false;
+                self.ui.session_editor.active[i] = Some(clip.id);
+                self.ui.bypassed[i] = clip.nested().is_some_and(|id| {
+                    !self.live_shots.shows(i, clip.id, motion)
+                        || self.ui.nested_frame_is_empty(id, clip, frame)
+                });
+                continue;
+            }
             // Any track can play any pool asset; the track only picks the deck.
             let asset = self
                 .ui
@@ -412,7 +427,8 @@ impl State {
             return;
         }
         let sequence = self.ui.sequence.clone();
-        if virtual_core::sequence_audio::voices(&sequence, 48_000).is_empty() {
+        let others = self.ui.other_sequences();
+        if virtual_core::sequence_audio::voices(&sequence, &others, 48_000).is_empty() {
             self.ui.session_editor.status =
                 "The sequence has no audible audio clips to export".into();
             return;
@@ -433,19 +449,20 @@ impl State {
         };
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            let result = virtual_media::export_sequence_wav(&path, &sequence, &sources, 48_000)
-                .map(|(frames, clipped)| {
-                    format!(
-                        "Audio exported: {} · {:.1} s{}",
-                        path.display(),
-                        frames as f64 / 48_000.0,
-                        if clipped {
-                            " · the mix clipped; lower a gain and export again"
-                        } else {
-                            ""
-                        }
-                    )
-                });
+            let result =
+                virtual_media::export_sequence_wav(&path, &sequence, &others, &sources, 48_000)
+                    .map(|(frames, clipped)| {
+                        format!(
+                            "Audio exported: {} · {:.1} s{}",
+                            path.display(),
+                            frames as f64 / 48_000.0,
+                            if clipped {
+                                " · the mix clipped; lower a gain and export again"
+                            } else {
+                                ""
+                            }
+                        )
+                    });
             let _ = tx.send(result);
         });
         self.audio_export = Some(rx);
@@ -553,7 +570,8 @@ impl State {
             self.ui.session_editor.status = "A timeline export is already running".into();
             return;
         }
-        let sources = match export_sources(&self.ui.sequence, &self.ui.media_pool) {
+        let others = self.ui.other_sequences();
+        let sources = match export_sources(&self.ui.sequence, &others, &self.ui.media_pool) {
             Ok(sources) => sources,
             Err(error) => {
                 self.ui.session_editor.status = error;
@@ -572,7 +590,16 @@ impl State {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let result = virtual_media::validate_sequence_sources(&sequence, &sources)
-                .and_then(|()| virtual_io::export_sequence_otio(&path, &sequence, &sources))
+                .and_then(|()| {
+                    sequences_inside(&sequence, &others)
+                        .into_iter()
+                        .try_for_each(|nested| {
+                            virtual_media::validate_sequence_sources(nested, &sources)
+                        })
+                })
+                .and_then(|()| {
+                    virtual_io::export_sequence_otio(&path, &sequence, &others, &sources)
+                })
                 .map(|()| (path, virtual_io::otio_omissions(&sequence)));
             let _ = tx.send(result.map_err(|e| e.to_string()));
         });
@@ -607,13 +634,16 @@ impl State {
 /// Resolve pool references before asking for an output path. The worker probes
 /// the files again and checks source ranges before writing.
 fn export_sources(
-    sequence: &virtual_core::sequence::ShowSequence,
+    sequence: &ShowSequence,
+    others: &[ShowSequence],
     pool: &crate::pool::MediaPool,
 ) -> Result<Vec<(u64, PathBuf)>, String> {
     sequence.validate().map_err(str::to_owned)?;
-    sequence
-        .clips
-        .iter()
+    let nested = sequences_inside(sequence, others);
+    let mut sources: Vec<(u64, PathBuf)> = std::iter::once(sequence)
+        .chain(nested)
+        .flat_map(|sequence| &sequence.clips)
+        .filter(|clip| clip.kind.is_media())
         .map(|clip| {
             let prefix = format!(
                 "{} · {}",
@@ -628,9 +658,12 @@ fn export_sources(
                     "{prefix}: media is offline; relink it before export"
                 ));
             }
-            Ok((clip.id, asset.path.clone()))
+            Ok((clip.asset, asset.path.clone()))
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    sources.sort_unstable();
+    sources.dedup();
+    Ok(sources)
 }
 
 const MEDIA_EXTENSIONS: [&str; 17] = [
@@ -700,14 +733,14 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            export_sources(&sequence, &pool)
+            export_sources(&sequence, &[], &pool)
                 .unwrap_err()
                 .contains("missing")
         );
         let path = PathBuf::from("/show/take.mov");
         let id = pool.add(path.clone()).unwrap();
         assert_eq!(
-            export_sources(&sequence, &pool).unwrap(),
+            export_sources(&sequence, &[], &pool).unwrap(),
             vec![(1, path.clone())]
         );
         let mut movie = metadata("/show/take.mov", Some(2), false);
@@ -757,7 +790,7 @@ mod tests {
         );
         pool.relink(id, PathBuf::new());
         assert!(
-            export_sources(&sequence, &pool)
+            export_sources(&sequence, &[], &pool)
                 .unwrap_err()
                 .contains("offline")
         );
@@ -777,6 +810,7 @@ mod tests {
             track: 0,
             duration: 30,
             legacy_slot: None,
+            kind: Default::default(),
             name: "take".into(),
             link: 0,
             legacy_linked_audio: false,

@@ -17,7 +17,10 @@ This matrix reflects the current source tree, not the aspirational MVP notes.
 | Mixing | Independent A/B composites, 35 blend modes, Solo/Bypass, transforms, crop/source modes, linear/equal-power crossfade, master opacity and blackout |
 | Output | Offscreen preset/custom program target, clean second window, display selection, aspect preservation, enable/fullscreen, calibration overlays and surface-health diagnostics |
 | Built-in deck effects | Fused Geometry UV prepass plus Color + Levels and Stylize + Key groups; only Color/Stylize change relative pixel order. Includes grading, mirror, fractal fold (plus spiral, Kali and Koch fold variants), neon, jitter, edges, bit reduction, black light, pixelate, luma key and bloom |
-| Keying | Keying Studio on any deck: chroma, exact color, dark or bright keys, a one-click search for the screen color, matte cleaning, shrink/grow, feather, spill removal, edge color repair, garbage and holdout areas, and a view of every stage |
+| Keying | Keying Studio on any deck: chroma, exact color, dark or bright keys, a one-click search for the screen color, matte cleaning, shrink/grow, feather, spill removal, edge color repair, garbage and holdout areas, a difference key against a clean plate taken from the deck, light wrap from the layers beneath, and a view of every stage |
+| Color | Color Studio on any deck, master slot or adjustment layer: exposure, white balance, contrast, lift/gamma/gain wheels, `.cube` lookup tables and six looks; 16-bit deck pictures; waveform, RGB parade, vectorscope and histogram for Program and the timeline preview |
+| Node patches | One patch per deck of up to 32 nodes: every deck effect, blends, masks, transforms, drawn shapes and the layers beneath; templates, undo, a live picture of the selected node, MIDI and modulation of node settings |
+| Adjustment layers and nesting | Adjustment decks and timeline clips that treat the picture beneath them; sequences inside sequences with sound, up to four deep, in preview, export and live playback |
 | Master effects and packages | Two reorderable slots with separable blur, persistent feedback/trails or registry-discovered one/two-pass WGSL packages; grouped controls, one-click looks, stable parameter identity, last-known-good reload and Recursive 2D, Fractal Volume 3D and Hyper Recursion 4D+ packages |
 | Modulation | Three LFOs and eight bipolar routes per deck across 18 continuous effect destinations |
 | OSC | Bounded OSC 1.0 UDP input/output, nested bundles, NTP-timetag scheduling, initial state snapshots, live health counters and origin-aware routes for mixer, decks, clips, scenes, tempo and output |
@@ -41,7 +44,7 @@ This matrix reflects the current source tree, not the aspirational MVP notes.
 | Output routing | Shared operator/output presentation, connected-display selection, persisted descriptor, topology polling and surface recovery diagnostics | Stronger identity across display topology changes and show-machine soak testing |
 | Performance | Bounded workers, reusable CPU RGBA frame leases, 29.5 MB maximum first-frame cache, capped keyframe indexes, deterministic decoder faults and accelerated/extended soak coverage | Physical-media and show-machine soak certification |
 | Typed graph runtime | Versioned typed node contracts, six rate domains, validation, explicit feedback rules, deterministic scheduling, immutable plans, resource lifetime reuse and GPU/memory budgets; the 11-node four-deck graph lowers to authoritative fused-composite, master-effect and output stages | Add executors beyond the compatibility graph, complete color/resolution inference and independently execute nodes that cannot be fused |
-| Live transactions | Isolated shadow graphs, all-or-nothing preparation, last-known-good retention and frame/beat/bar/timecode commit scheduling | Graph editor/preview UI, prewarming and live operator commit controls |
+| Live transactions | Isolated shadow graphs, all-or-nothing preparation, last-known-good retention and frame/beat/bar/timecode commit scheduling | An editor for the show graph itself (deck patches have one), prewarming and live operator commit controls |
 | Performance replay | Serializable show commands, session state, checkpoints, deterministic replay and versioned JSONL journals; operators can start named takes, add labeled timeline markers, scrub full journal history into named branches, safely manage take metadata, export/archive unique bundle copies and edit scoped deterministic seeds | Add marker editing and carry takes in show packs |
 
 The current shader/package boundary and the phased per-deck upgrade are detailed
@@ -54,6 +57,6 @@ target-specific `deck-v1` GPU contract.
 - External timecode (LTC/MTC) input, cue groups and an isolated picture of the next cue
 - OSC route expansion/discovery and Syphon/Spout
 - Configurable keyboard shortcuts and MIDI controller feedback
-- Timeline titles, masks and nested sequences
+- Timeline titles, drawn masks and curves; a 16-bit or HDR master mix
 - Developer ID signing, notarization and a pre-macOS-26 FFmpeg build (`--portable` bundles Homebrew FFmpeg)
-- Graph editor, Score view, Spatial view and compiled GPU node execution
+- Editing the show graph beyond deck patches, Score view and Spatial view

@@ -1,10 +1,12 @@
 //! Master effect slots, custom package controls and master modulation routing.
 
 use super::deck::{
-    LfoFields, algorithm_tiles, draw_lfo_shape, mod_source_combo, modulation_meter,
-    package_parameter, package_parameters,
+    LfoFields, algorithm_tiles, default_parameters, draw_lfo_shape, mod_source_combo,
+    modulation_meter,
 };
+use super::effect_body::EffectContext;
 use super::*;
+use crate::effect_places::{EffectPlace, EffectValues, FileStates};
 
 pub(super) fn draw_master_effects(
     ui: &mut egui::Ui,
@@ -92,7 +94,15 @@ pub(super) fn draw_master_effects(
                 }
             });
             if slot.kind == MasterEffectKind::Custom && !show_mode {
-                draw_custom_effect(ui, index, slot, effect_packages, palette, actions);
+                draw_custom_effect(
+                    ui,
+                    index,
+                    slot,
+                    effect_packages,
+                    &state.effect_files,
+                    palette,
+                    actions,
+                );
             }
         });
     }
@@ -175,6 +185,7 @@ fn draw_custom_effect(
     slot_index: usize,
     slot: &mut MasterEffectSlot,
     packages: &[EffectDescriptor],
+    file_states: &FileStates,
     palette: ThemePalette,
     actions: &mut Vec<UiAction>,
 ) {
@@ -192,14 +203,8 @@ fn draw_custom_effect(
         .iter()
         .find(|package| package.id == slot.package_id)
     {
-        slot.parameters = package
-            .parameters
-            .iter()
-            .map(|parameter| EffectParameterValue {
-                id: parameter.id.clone(),
-                value: parameter.default,
-            })
-            .collect();
+        slot.parameters = default_parameters(package);
+        slot.files = Default::default();
     }
     let Some(package) = packages
         .iter()
@@ -215,7 +220,7 @@ fn draw_custom_effect(
         return;
     };
     let mut cost = format!("{} render pass(es)", package.pass_count);
-    if package.history == EffectHistoryResource::PreviousSlotOutput {
+    if package.resources.history == EffectHistoryResource::PreviousSlotOutput {
         cost.push_str(" · keeps the previous frame");
     }
     if package.description.is_empty() {
@@ -223,75 +228,17 @@ fn draw_custom_effect(
     } else {
         ui.weak(&package.description).on_hover_text(cost);
     }
-    if !package.presets.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.weak("Looks");
-            for preset in &package.presets {
-                let response = buttons::midi_button(
-                    ui,
-                    &format!("master.slot.{slot_index}.look.{}", preset.label),
-                    &format!("Master slot {} · Look {}", slot_index + 1, preset.label),
-                    |ui| ui.button(&preset.label),
-                );
-                if response.clicked() {
-                    for (parameter_id, preset_value) in &preset.values {
-                        if let Some(value) = slot
-                            .parameters
-                            .iter_mut()
-                            .find(|value| value.id == *parameter_id)
-                        {
-                            value.value = *preset_value;
-                        }
-                    }
-                }
-                if !preset.description.is_empty() {
-                    response.on_hover_text(&preset.description);
-                }
-            }
-            if buttons::midi_button(
-                ui,
-                &format!("master.slot.{slot_index}.reset_controls"),
-                &format!("Master slot {} · Reset controls", slot_index + 1),
-                |ui| ui.button("Reset controls"),
-            )
-            .clicked()
-            {
-                for parameter in &package.parameters {
-                    if let Some(value) = slot
-                        .parameters
-                        .iter_mut()
-                        .find(|value| value.id == parameter.id)
-                    {
-                        value.value = parameter.default;
-                    }
-                }
-            }
-        });
-    }
-    let package_id = slot.package_id.clone();
-    package_parameters(ui, package, |ui, parameter| {
-        let index = slot
-            .parameters
-            .iter()
-            .position(|value| value.id == parameter.id)
-            .unwrap_or_else(|| {
-                slot.parameters.push(EffectParameterValue {
-                    id: parameter.id.clone(),
-                    value: parameter.default,
-                });
-                slot.parameters.len() - 1
-            });
-        package_parameter(
-            ui,
-            parameter,
-            &mut slot.parameters[index].value,
-            ControlTarget::MasterEffectParameter {
-                slot: slot_index as u8,
-                parameter_key: effect_parameter_key(&package_id, &parameter.id),
-            },
-            actions,
-        );
-    });
+    let context = EffectContext {
+        files: &slot.files,
+        file_states,
+        note: "",
+        palette,
+    };
+    let mut values = EffectValues {
+        place: EffectPlace::Master(slot_index),
+        parameters: &mut slot.parameters,
+    };
+    effect_body::draw(ui, package, &mut values, &context, actions);
 }
 
 fn draw_master_modulation(

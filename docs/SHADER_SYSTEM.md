@@ -19,7 +19,7 @@ source decode
     -> layer transform + crop + Fit / Fill / Stretch source mapping
     -> built-in Geometry UV stage
     -> Color + Levels / Stylize + Key in their relative order
-    -> optional stateless deck package slot
+    -> optional stateless deck package slot, or a patch of several
     -> layer blend into Bus A or Bus B
     -> bus crossfade
     -> two package-capable master slots
@@ -35,9 +35,10 @@ executes before Difference, Screen, Multiply and every other layer blend mode.
 | Area | Current contract |
 |---|---|
 | Native language | WGSL parsed by Naga and compiled by `wgpu` 29 |
-| Working color | Linear-sRGB shader math in RGBA8-sRGB render targets; final presentation remains sRGB |
+| Working color | Linear-sRGB shader math. Deck stages render to RGBA16Float; the mix and the master slots to RGBA8-sRGB; final presentation remains sRGB |
 | Built-in deck effects | Geometry is a fixed UV prepass; Color + Levels and Stylize + Key can exchange relative order inside the fused compositor |
-| Package placement | Two master slots plus one optional stateless slot on each deck |
+| Package placement | Two master slots plus one optional stateless slot on each deck, which may hold a patch of up to 32 nodes. An adjustment deck runs its slot on the layers beneath it |
+| Package files | A still picture and a `.cube` table per package, loaded in the background; `deck-v1` packages may also read the layers beneath the deck |
 | Package sequence | One or two fragment passes; this is a bounded sequence, not a DAG |
 | Package ABI | Manifest v1 implicitly targets `master-v1`; manifest v2 requires explicit targets and ABI. `deck-v1` may target deck alone or both deck and master |
 | Temporal state | At most one fixed previous-slot-output history texture per physical master slot |
@@ -198,10 +199,11 @@ one/two-pass master implementation remains a bounded pass sequence.
 
 ### S5 — Capability-gated HDR intermediates
 
-Status: planned after S4 budgeting.
+Status: partly implemented. Deck stages render to RGBA16Float on every adapter;
+WebGPU guarantees that format. The mix, history and master targets are still
+8-bit.
 
-Add an optional RGBA16Float working tier for intermediate layer, package,
-history and master targets. This roughly doubles their byte cost compared with
+Extend the RGBA16Float tier to the mix, history and master targets. This roughly doubles their byte cost compared with
 RGBA8 and therefore requires adapter capability checks, explicit 1080p/UHD
 memory estimates, deterministic SDR fallback and readback tests for highlight
 retention, alpha and final sRGB encoding. HDR here means internal processing;
@@ -238,7 +240,7 @@ the initial design.
 | `encase` | Evaluate as the alternative to code generation, especially for dynamic storage layouts |
 | Compute passes | Defer until typed resource budgets and deck extraction exist |
 | Arbitrary N-pass/DAG | Build as S4 through the graph compiler, not by raising the current pass-count constant |
-| RGBA16Float | Add as an optional measured tier, not an unconditional format replacement |
+| RGBA16Float | Used for deck stages; the mix and master targets still need a measured tier |
 | ISF / ShaderToy | Build offline adapters after the native package graph is mature |
 
 ## Memory gates
@@ -247,12 +249,16 @@ The current master SDR target owns seven full-resolution RGBA8-sRGB textures.
 Its additional capacity beyond the direct final target is approximately
 47.5 MiB at 1920×1080 and 189.8 MiB at 3840×2160.
 
-The deck executor reserves five full-resolution RGBA8-sRGB textures: one
-shared precomposition input and four stable deck outputs. Its incremental cost
-is approximately 39.6 MiB at 1920×1080 and 158.2 MiB at 3840×2160, regardless
-of how many packages are selected. Together with master capacity beyond the
-direct final target, the incremental shader-target budget is about 87.1 MiB at
-1080p and 348.0 MiB at UHD. S5 must publish both SDR and RGBA16Float totals.
+The deck executor reserves six full-resolution RGBA16Float textures: one shared
+precomposition input, one for the layers beneath and four stable deck outputs.
+Its incremental cost is approximately 94.9 MiB at 1920×1080 and 379.7 MiB at
+3840×2160, regardless of how many packages are selected. Together with master
+capacity beyond the direct final target, the incremental shader-target budget is
+about 142.4 MiB at 1080p and 569.5 MiB at UHD.
+
+A patch adds one RGBA16Float texture for each result that must be kept at the
+same time (15.8 MiB at 1080p, 63.3 MiB at UHD). The graph compiler reuses them
+and refuses a patch that would need more than 2 GiB.
 These figures are
 acceptance gates, not estimates hidden in implementation notes.
 

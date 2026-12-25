@@ -30,7 +30,7 @@ fn main() -> anyhow::Result<()> {
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
     let program = ProgramTarget::new(&device, [SIZE, SIZE]);
     let presenter = ProgramPresenter::new(&device, &program, PROGRAM_FORMAT);
-    let mut processor = MasterEffectProcessor::new(&device, &program);
+    let mut processor = MasterEffectProcessor::new(&device, &queue, &program);
     let mut chain = MasterEffectChain::default();
     if id != "none" {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

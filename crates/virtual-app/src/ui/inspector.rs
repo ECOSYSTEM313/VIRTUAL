@@ -128,6 +128,10 @@ impl Performance<'_, '_> {
     ) {
         let index = id.index();
         let state = &mut *self.state;
+        let patch = match state.deck_parameters(index) {
+            crate::patches::DeckParameters::Patch(parameters) => Some(parameters),
+            crate::patches::DeckParameters::Package(_) => None,
+        };
         draw_section(
             ui,
             self.mixer,
@@ -145,7 +149,12 @@ impl Performance<'_, '_> {
                 mod_sources: state.mod_sources[index],
                 package: &mut state.deck_packages[index],
                 packages: &state.deck_effect_packages,
-                screen_color_note: &state.screen_color_notes[index],
+                patch_parameters: patch.as_deref(),
+                patch_problem: state.patch_problems[index].as_deref(),
+                shelved_patch: &mut state.shelved_patches[index],
+                effect_files: &state.effect_files,
+                keying_note: &state.keying_notes[index],
+                adjustment: &mut state.adjustments[index],
                 generator: self.metrics.generator_stats[index],
                 generator_window: &mut state.generator_windows[index],
             },

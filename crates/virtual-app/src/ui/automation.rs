@@ -25,39 +25,45 @@ pub(crate) struct SelectedKeyframe {
 
 /// Values a lane can reach: the span of the control it drives.
 fn target_range(target: ControlTarget, state: &UiState) -> [f32; 2] {
-    let parameter = match target {
-        ControlTarget::EffectParameter { effect, .. } => {
-            return match effect {
-                0 => [-1.0, 1.0],
-                1 | 2 => [0.0, 4.0],
-                3 => [0.0, 0.95],
-                4 => [0.01, 1.0],
-                5 => [0.1, 4.0],
-                6 => [0.0, 0.1],
-                16 => [0.02, 1.0],
-                _ => [0.0, 1.0],
-            };
-        }
+    let span = |parameter: Option<&virtual_render::EffectParameterSchema>| {
+        parameter.map_or_else(
+            || virtual_core::default_output_range(target),
+            |parameter| [parameter.minimum, parameter.maximum],
+        )
+    };
+    match target {
+        ControlTarget::EffectParameter { effect, .. } => match effect {
+            0 => [-1.0, 1.0],
+            1 | 2 => [0.0, 4.0],
+            3 => [0.0, 0.95],
+            4 => [0.01, 1.0],
+            5 => [0.1, 4.0],
+            6 => [0.0, 0.1],
+            16 => [0.02, 1.0],
+            _ => [0.0, 1.0],
+        },
         ControlTarget::DeckEffectParameter {
             deck,
             parameter_key,
-        } => state.deck_packages.get(usize::from(deck)).and_then(|slot| {
-            parameter(&state.deck_effect_packages, &slot.package_id, parameter_key)
-        }),
+        } => span(
+            state
+                .deck_parameter(usize::from(deck), parameter_key)
+                .as_ref(),
+        ),
         ControlTarget::MasterEffectParameter {
             slot,
             parameter_key,
-        } => state
-            .master_effects
-            .slots
-            .get(usize::from(slot))
-            .and_then(|slot| parameter(&state.effect_packages, &slot.package_id, parameter_key)),
-        _ => None,
-    };
-    parameter.map_or_else(
-        || virtual_core::default_output_range(target),
-        |parameter| [parameter.minimum, parameter.maximum],
-    )
+        } => span(
+            state
+                .master_effects
+                .slots
+                .get(usize::from(slot))
+                .and_then(|slot| {
+                    parameter(&state.effect_packages, &slot.package_id, parameter_key)
+                }),
+        ),
+        _ => span(None),
+    }
 }
 
 fn parameter<'a>(
@@ -81,23 +87,19 @@ fn targets(state: &UiState, deck: DeckId) -> Vec<ControlTarget> {
                 .deck()
                 .is_none_or(|index| usize::from(index) == deck.index())
     };
-    let slot = &state.deck_packages[deck.index()];
-    let package = state
-        .deck_effect_packages
-        .iter()
-        .find(|package| package.id == slot.package_id);
+    let package = &state.deck_packages[deck.index()].package_id;
+    let parameters = state.deck_parameters(deck.index());
     super::midi::midi_targets()
         .into_iter()
         .filter(on_deck)
-        .chain(package.into_iter().flat_map(|package| {
-            package
-                .parameters
+        .chain(
+            parameters
                 .iter()
                 .map(|parameter| ControlTarget::DeckEffectParameter {
                     deck: deck.index() as u8,
-                    parameter_key: effect_parameter_key(&package.id, &parameter.id),
-                })
-        }))
+                    parameter_key: effect_parameter_key(package, &parameter.id),
+                }),
+        )
         .collect()
 }
 

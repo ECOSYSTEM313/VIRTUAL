@@ -4,9 +4,9 @@ use crate::pool::MediaPool;
 use std::time::Instant;
 use virtual_core::CurveType;
 use virtual_core::sequence::{
-    AUDIO_TRACK_BASE, DECK_COUNT, Edge, MAX_AUDIO_TRACKS, MAX_SEQUENCE_CLIPS, MAX_SEQUENCE_MARKERS,
-    MAX_VIDEO_TRACKS, SequenceClip, SequenceMarker, SequenceRate, ShowSequence, is_audio,
-    track_label,
+    AUDIO_TRACK_BASE, ClipKind, DECK_COUNT, Edge, MAX_AUDIO_TRACKS, MAX_NESTING,
+    MAX_SEQUENCE_CLIPS, MAX_SEQUENCE_MARKERS, MAX_VIDEO_TRACKS, SequenceClip, SequenceMarker,
+    SequenceRate, ShowSequence, is_audio, track_label,
 };
 use virtual_core::sequence_look::TransitionKind;
 use virtual_media::{ClipAddress, ClipBank, DeckId};
@@ -153,6 +153,8 @@ pub(crate) enum Command {
     AddTrack {
         audio: bool,
     },
+    /// Put an adjustment layer over what is at the playhead or in the marks.
+    AddAdjustment,
     RemoveTrack(u8),
     /// Percent; negative plays backwards.
     SetSpeed(i32),
@@ -221,9 +223,53 @@ impl ParkedSequence {
             .flat_map(|sequence| &sequence.clips)
             .any(|clip| clip.asset == asset)
     }
+
+    /// Whether this sequence, or a step of its history, plays another.
+    fn nests(&self, id: u64) -> bool {
+        std::iter::once(&self.sequence)
+            .chain(&self.undo)
+            .chain(&self.redo)
+            .flat_map(|sequence| &sequence.clips)
+            .any(|clip| clip.nested() == Some(id))
+    }
+}
+
+/// What the open sequence may have inside it, given what is inside the
+/// others and which of them it is in itself.
+#[derive(Clone, Default)]
+pub(crate) struct Nesting {
+    /// Each other sequence: its length in seconds, every sequence inside it,
+    /// and how many levels of them.
+    others: std::collections::HashMap<u64, (f64, Vec<u64>, usize)>,
+    /// Levels of sequences around the open one.
+    above: usize,
+}
+
+impl Nesting {
+    fn has(&self, id: u64) -> bool {
+        self.others.contains_key(&id)
+    }
+
+    fn problem(&self, sequence: &ShowSequence) -> Result<(), &'static str> {
+        for id in sequence.clips.iter().filter_map(SequenceClip::nested) {
+            let (_, inside, levels) = self
+                .others
+                .get(&id)
+                .ok_or("That sequence is no longer in the project")?;
+            if id == sequence.id || inside.contains(&sequence.id) {
+                return Err("A sequence cannot contain itself");
+            }
+            if self.above + 1 + levels > MAX_NESTING {
+                return Err("Sequences are nested too deeply");
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct SessionEditor {
+    pub(crate) nesting: Nesting,
+    pub(crate) nest_request: Option<NestRequest>,
     pub frame: u64,
     pub playing: bool,
     /// Signed playback rate of the planning clock: J/K/L shuttle.
@@ -340,6 +386,8 @@ impl Default for SessionEditor {
             clipboard: Vec::new(),
             stills: Vec::new(),
             lengths: Default::default(),
+            nesting: Default::default(),
+            nest_request: None,
             source_edit: None,
             fit_requested: false,
             reveal_playhead: false,
@@ -396,6 +444,10 @@ impl SessionEditor {
     /// Source frames an asset has at a rate, when that is known and limited.
     fn source_length(&self, rate: SequenceRate) -> impl Fn(&SequenceClip) -> Option<u64> + '_ {
         move |clip| {
+            if let Some(id) = clip.nested() {
+                let (seconds, ..) = self.nesting.others.get(&id)?;
+                return Some(rate.frames_round(*seconds));
+            }
             self.lengths
                 .get(&clip.asset)
                 .map(|seconds| rate.frames_floor(*seconds))
@@ -423,7 +475,7 @@ impl SessionEditor {
         if next == *sequence {
             return false;
         }
-        if let Err(error) = next.validate() {
+        if let Err(error) = next.validate().and_then(|()| self.nesting.problem(&next)) {
             self.status = error.into();
             return false;
         }
@@ -480,12 +532,26 @@ impl SessionEditor {
             .collect()
     }
 
+    /// The next history snapshot, unless a sequence edited since then makes
+    /// one of its nested clips impossible.
+    fn step_back(&mut self, sequence: &ShowSequence, redo: bool) -> Option<ShowSequence> {
+        let history = if redo { &mut self.redo } else { &mut self.undo };
+        let mut snapshot = history.pop()?;
+        snapshot.id = sequence.id;
+        if let Err(problem) = self.nesting.problem(&snapshot) {
+            self.status = format!("That step cannot come back: {problem}");
+            return None;
+        }
+        Some(snapshot)
+    }
+
     /// Swap in a history snapshot. Track lock/mute and the name are not edits.
     /// Removing a track renumbers clips, so it clears the history instead.
     fn restore(sequence: &mut ShowSequence, mut snapshot: ShowSequence) -> ShowSequence {
         snapshot.tracks = sequence.tracks.clone();
         snapshot.audio_tracks = sequence.audio_tracks.clone();
         snapshot.name = sequence.name.clone();
+        snapshot.id = sequence.id;
         std::mem::replace(sequence, snapshot)
     }
 
@@ -680,12 +746,12 @@ impl SessionEditor {
         }
         match command {
             Command::Undo => {
-                if let Some(snapshot) = self.undo.pop() {
+                if let Some(snapshot) = self.step_back(sequence, false) {
                     self.redo.push(Self::restore(sequence, snapshot));
                 }
             }
             Command::Redo => {
-                if let Some(snapshot) = self.redo.pop() {
+                if let Some(snapshot) = self.step_back(sequence, true) {
                     self.undo.push(Self::restore(sequence, snapshot));
                 }
             }
@@ -996,6 +1062,16 @@ impl SessionEditor {
             Command::AddTrack { audio } => {
                 next.add_track(audio).ok_or("Track limit reached")?;
             }
+            Command::AddAdjustment => {
+                let layer = adjustment_layer(next, frame)?;
+                let start = layer.start;
+                let placed = next.overwrite_edits(vec![layer]);
+                if placed.is_empty() {
+                    return Err("The sequence is full");
+                }
+                after.select = Some(placed);
+                after.frame = Some(frame.max(start));
+            }
             Command::SetSpeed(speed) => {
                 let mut changed = false;
                 for id in &selection {
@@ -1146,6 +1222,7 @@ fn assemble_stop_motion(
             track,
             asset: asset.id,
             legacy_slot: None,
+            kind: Default::default(),
             name: asset.name.chars().take(128).collect(),
             start: frame + offset as u64,
             duration: 1,
@@ -1211,6 +1288,7 @@ fn source_clip(
         track,
         asset: asset.id,
         legacy_slot: None,
+        kind: Default::default(),
         name: asset.name.chars().take(128).collect(),
         start: sequence.mark_in.unwrap_or(frame),
         duration,
@@ -1293,6 +1371,91 @@ fn media_rows(
         BinSort::Imported => {}
     }
     rows.into_iter().map(|asset| asset.id).collect()
+}
+
+/// A clip with no media of its own.
+fn plain_clip(kind: ClipKind, name: &str, track: u8, start: u64, duration: u64) -> SequenceClip {
+    SequenceClip {
+        id: 0,
+        track,
+        asset: 0,
+        kind,
+        legacy_slot: None,
+        name: name.chars().take(128).collect(),
+        start,
+        duration: duration.max(1),
+        source_in: 0,
+        link: 0,
+        legacy_linked_audio: false,
+        speed: 100,
+        gain_cb: 0,
+        fade_in: 0,
+        fade_out: 0,
+        look: Default::default(),
+        transition: None,
+        enabled: true,
+    }
+}
+
+/// Seconds an adjustment layer lasts when nothing says how long.
+const ADJUSTMENT_SECONDS: f64 = 5.0;
+
+/// An adjustment layer for the marked range, or for the clips at the
+/// playhead, on the lowest track that is free above them and has a deck to
+/// itself there: it treats what the decks beneath it show.
+fn adjustment_layer(sequence: &ShowSequence, frame: u64) -> Result<SequenceClip, &'static str> {
+    let tracks = sequence.tracks.len() as u8;
+    let (start, end) = sequence.marked_range().unwrap_or_else(|| {
+        (0..tracks)
+            .rev()
+            .find_map(|track| sequence.at(track, frame))
+            .filter(|clip| !clip.is_adjustment())
+            .map_or(
+                (
+                    frame,
+                    frame + sequence.rate().frames_round(ADJUSTMENT_SECONDS),
+                ),
+                |clip| (clip.start, clip.end()),
+            )
+    });
+    let there =
+        |clip: &&SequenceClip| !is_audio(clip.track) && clip.start < end && start < clip.end();
+    let top = sequence
+        .clips
+        .iter()
+        .filter(there)
+        .map(|clip| clip.track)
+        .max();
+    let deck = |track: u8| sequence.track(track).and_then(|track| track.deck);
+    let track = (top.map_or(1, |top| top + 1)..tracks)
+        .find(|track| {
+            !sequence.locked(*track)
+                && deck(*track).is_some()
+                && sequence
+                    .clips
+                    .iter()
+                    .filter(there)
+                    .all(|clip| deck(clip.track) != deck(*track))
+        })
+        .ok_or("An adjustment layer needs a free, unlocked track above, on a deck of its own")?;
+    Ok(plain_clip(
+        ClipKind::Adjustment,
+        "Adjustment",
+        track,
+        start,
+        end - start,
+    ))
+}
+
+/// Something asked of the timeline that involves more than the open sequence.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum NestRequest {
+    /// Turn the selection into a sequence of its own.
+    Selection,
+    /// Open the sequence with this identity.
+    Open(u64),
+    /// Put the sequence at a bin position into the open one.
+    Place(usize),
 }
 
 /// Lanes from the top: video tracks highest first, then audio tracks.
@@ -1394,7 +1557,10 @@ fn draw_sequences(ui: &mut egui::Ui, state: &mut UiState) {
                 .on_hover_text("Delete this sequence. This cannot be undone.")
                 .clicked()
             {
-                state.delete_sequence();
+                if !state.delete_sequence() {
+                    state.session_editor.status =
+                        "This sequence is used inside another. Remove it there first.".into();
+                }
                 ui.close();
             }
         });
@@ -1610,11 +1776,12 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
         });
     });
 
+    state.sync_editor();
+    let names = state.sequence_names();
+    let active = state.active_sequence;
     let pool = &state.media_pool;
     let seq = &mut state.sequence;
     let ed = &mut state.session_editor;
-    ed.stills = pool.stills();
-    ed.lengths = pool.lengths();
     let fps = seq.fps;
     let seq_rate = seq.rate();
     ui.horizontal_wrapped(|ui| {
@@ -1636,7 +1803,38 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
         ui.separator();
         break_before(ui, 96.0);
         ui.add_enabled_ui(ed.can_edit(), |ui| {
-            ui.menu_button("Add track", |ui| {
+            ui.menu_button("Add", |ui| {
+                ui.set_min_width(190.0);
+                if ui
+                    .button("Adjustment layer")
+                    .on_hover_text("Treat everything beneath it: over the marked range, or the clip at the playhead. Its look, its fades and its deck's effect apply to the picture of the decks below.")
+                    .clicked()
+                {
+                    commands.push(Command::AddAdjustment);
+                    ui.close();
+                }
+                ui.menu_button("Sequence", |ui| {
+                    if names.len() < 2 {
+                        ui.weak("There is no other sequence");
+                    }
+                    for (position, name) in names.iter().enumerate() {
+                        if position != active && ui.button(name).clicked() {
+                            ed.nest_request = Some(NestRequest::Place(position));
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Play another sequence as one clip, at the playhead on the targeted tracks");
+                if ui
+                    .add_enabled(!ed.selection.is_empty(), egui::Button::new("Nest selection"))
+                    .on_hover_text("Turn the selected clips into a sequence of their own and play it in their place")
+                    .clicked()
+                {
+                    ed.nest_request = Some(NestRequest::Selection);
+                    ui.close();
+                }
+                ui.separator();
                 if ui
                     .add_enabled(seq.tracks.len() < MAX_VIDEO_TRACKS, egui::Button::new("Video track"))
                     .on_hover_text("Add a video track on top. Route it to a deck in its header to see it in Program.")
@@ -1898,6 +2096,10 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
     for command in commands.drain(..) {
         ed.run(seq, command);
     }
+    if let Some(request) = ed.nest_request.take() {
+        state.nest(request);
+    }
+    let ed = &mut state.session_editor;
     if !ed.status.is_empty() {
         ui.colored_label(palette.warning, &ed.status);
     }
@@ -1926,11 +2128,15 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
 /// clip that is not dragged on the timeline.
 pub(super) fn draw_inspector(ui: &mut egui::Ui, state: &mut UiState) {
     let palette = state.theme.palette();
+    state.sync_editor();
+    let names: std::collections::HashMap<u64, String> = state
+        .parked
+        .iter()
+        .map(|parked| (parked.sequence.id, parked.sequence.name.clone()))
+        .collect();
     let pool = &state.media_pool;
     let seq = &mut state.sequence;
     let ed = &mut state.session_editor;
-    ed.stills = pool.stills();
-    ed.lengths = pool.lengths();
     let fps = seq.fps;
     let seq_rate = seq.rate();
     let mut commands = Vec::new();
@@ -1997,6 +2203,27 @@ pub(super) fn draw_inspector(ui: &mut egui::Ui, state: &mut UiState) {
                             );
                         }
                     });
+                    match c.kind {
+                        ClipKind::Media => {}
+                        ClipKind::Adjustment => {
+                            ui.weak("Treats the picture of the decks beneath it. Opacity is how strongly; position, scale and crop are where. The effect on its deck applies too.");
+                        }
+                        ClipKind::Sequence(id) => {
+                            ui.horizontal_wrapped(|ui| {
+                                match names.get(&id) {
+                                    Some(name) => ui.weak(format!("Plays the sequence \"{name}\"")),
+                                    None => ui.colored_label(palette.danger, "Its sequence is missing"),
+                                };
+                                if ui
+                                    .button("Open sequence")
+                                    .on_hover_text("Edit it. Every place it is used changes with it.")
+                                    .clicked()
+                                {
+                                    ed.nest_request = Some(NestRequest::Open(id));
+                                }
+                            });
+                        }
+                    }
                     // Typing a time for one clip of a linked pair would slide it
                     // off its partner; Alt-click selects one alone.
                     if group.len() == 1 {
@@ -2005,16 +2232,22 @@ pub(super) fn draw_inspector(ui: &mut egui::Ui, state: &mut UiState) {
                         ui.add(egui::DragValue::new(&mut c.start).range(0..=limit(fps)));
                         ui.label("Duration");
                         ui.add(egui::DragValue::new(&mut c.duration).range(1..=limit(fps)));
-                        ui.label("Source In");
-                        ui.add(egui::DragValue::new(&mut c.source_in).range(0..=limit(fps)));
-                        ui.weak(format!(
-                            "ends {} · source out {}",
-                            seq_rate.timecode(c.end()),
-                            seq_rate.timecode(c.source_end())
-                        ));
+                        if c.is_adjustment() {
+                            ui.weak(format!("ends {}", seq_rate.timecode(c.end())));
+                        } else {
+                            ui.label("Source In");
+                            ui.add(egui::DragValue::new(&mut c.source_in).range(0..=limit(fps)));
+                            ui.weak(format!(
+                                "ends {} · source out {}",
+                                seq_rate.timecode(c.end()),
+                                seq_rate.timecode(c.source_end())
+                            ));
+                        }
                     });
                     }
-                    ui.horizontal_wrapped(|ui| {
+                    // An adjustment has no speed, and a nested sequence keeps its own.
+                    if c.kind.is_media() {
+                        ui.horizontal_wrapped(|ui| {
                         // A drag is one edit: commit when it ends, not per pixel.
                         let current = c.speed.abs();
                         let mut percent = ed
@@ -2049,6 +2282,7 @@ pub(super) fn draw_inspector(ui: &mut egui::Ui, state: &mut UiState) {
                         }
                         ui.weak(format!("{} source frame(s)", c.source_used()));
                     });
+                    }
                     if is_audio(c.track) {
                         ui.horizontal_wrapped(|ui| {
                             let mut decibels = f32::from(c.gain_cb) / 10.0;
@@ -2511,6 +2745,18 @@ fn draw_tracks(
                         // A clip whose media cannot play says so on its face.
                         let asset = pool.get(clip.asset);
                         let problem = match asset.map(|asset| asset.problem()) {
+                            _ if clip.is_adjustment() && track.deck.is_none() => Some("no deck"),
+                            _ if clip.is_adjustment() => None,
+                            _ if clip.nested().is_some_and(|id| !ed.nesting.has(id)) => {
+                                Some("sequence missing")
+                            }
+                            _ if clip.nested().is_some() && !audio && track.deck.is_none() => {
+                                Some("no deck")
+                            }
+                            _ if clip.nested().is_some() && view.deck_conflict(clip) => {
+                                Some("shares its deck")
+                            }
+                            _ if clip.nested().is_some() => None,
                             None | Some(Some("offline")) => Some("media offline"),
                             Some(Some("loading")) => Some("loading"),
                             Some(Some(_)) => Some("media unreadable"),
@@ -2575,6 +2821,22 @@ fn draw_tracks(
                                 egui::StrokeKind::Inside,
                             );
                         }
+                        if clip.is_adjustment() {
+                            // Slanted lines: it has no picture of its own.
+                            let area = painter.with_clip_rect(tile.shrink(1.0).intersect(visible));
+                            let left = tile.left().max(visible.left() - ROW);
+                            let mut x = left - (left - tile.left()).rem_euclid(9.0) - ROW;
+                            while x < tile.right().min(visible.right()) {
+                                area.line_segment(
+                                    [
+                                        egui::pos2(x, tile.bottom()),
+                                        egui::pos2(x + tile.height(), tile.top()),
+                                    ],
+                                    egui::Stroke::new(1.0, color.gamma_multiply(0.35)),
+                                );
+                                x += 9.0;
+                            }
+                        }
                         super::clip_look::paint_on_tile(
                             &painter, tile, visible, &view, clip, palette, live,
                         );
@@ -2583,6 +2845,9 @@ fn draw_tracks(
                         } else {
                             clip.name.clone()
                         };
+                        if clip.nested().is_some() {
+                            name = format!("[{name}]");
+                        }
                         if clip.speed != 100 {
                             name = format!(
                                 "{name} · {}{}%",
@@ -2610,7 +2875,7 @@ fn draw_tracks(
                                 palette.muted_text
                             },
                         );
-                        if w > 150.0 {
+                        if w > 150.0 && !clip.is_adjustment() {
                             text.text(
                                 tile.left_bottom() + egui::vec2(5.0, -4.0),
                                 egui::Align2::LEFT_BOTTOM,
@@ -2680,9 +2945,14 @@ fn draw_tracks(
                             .collect()
                     };
                     if hit.double_clicked() && ed.tool != TimelineTool::Razor {
-                        ed.clip_tab = true;
-                        ed.clip_tab_source = pool.selected;
-                        ed.inspect = Some(clip.id);
+                        match clip.nested() {
+                            Some(id) if can_edit => ed.nest_request = Some(NestRequest::Open(id)),
+                            _ => {
+                                ed.clip_tab = true;
+                                ed.clip_tab_source = pool.selected;
+                                ed.inspect = Some(clip.id);
+                            }
+                        }
                     }
                     if hit.clicked() && ed.tool == TimelineTool::TrackSelect {
                         let ids = forward(&view);
@@ -2764,6 +3034,16 @@ fn draw_tracks(
                             } else {
                                 vec![clip.id]
                             };
+                        }
+                        if let Some(id) = clip.nested()
+                            && ui.button("Open sequence").clicked()
+                        {
+                            ed.nest_request = Some(NestRequest::Open(id));
+                            ui.close();
+                        }
+                        if ui.button("Nest selection").clicked() {
+                            ed.nest_request = Some(NestRequest::Selection);
+                            ui.close();
                         }
                         for (label, command) in [
                             ("Add edit at playhead", Command::Split),
@@ -3237,6 +3517,245 @@ fn draw_tracks(
 }
 
 impl UiState {
+    /// Every sequence but the open one, for whatever plays or draws nested
+    /// clips.
+    pub(crate) fn other_sequences(&self) -> Vec<ShowSequence> {
+        self.parked
+            .iter()
+            .map(|parked| parked.sequence.clone())
+            .collect()
+    }
+
+    fn other_sequence(&self, id: u64) -> Option<&ShowSequence> {
+        self.parked
+            .iter()
+            .map(|parked| &parked.sequence)
+            .find(|sequence| sequence.id == id && id != 0)
+    }
+
+    /// Give every sequence an identity, which clips that play it refer to.
+    fn identify_sequences(&mut self) {
+        virtual_core::sequence::identify_sequences(
+            std::iter::once(&mut self.sequence)
+                .chain(self.parked.iter_mut().map(|parked| &mut parked.sequence)),
+        );
+        self.sync_editor();
+    }
+
+    pub(crate) fn nest(&mut self, request: NestRequest) {
+        if !self.session_editor.can_edit() {
+            self.session_editor.status = NOT_EDITABLE.into();
+            return;
+        }
+        let result = match request {
+            NestRequest::Selection => self.nest_selection(),
+            NestRequest::Open(id) => {
+                let parked = self
+                    .parked
+                    .iter()
+                    .position(|parked| parked.sequence.id == id);
+                if let Some(index) = parked {
+                    // Bin order counts the open sequence too.
+                    let position = index + usize::from(index >= self.active_sequence);
+                    self.open_sequence(position);
+                }
+                Ok(())
+            }
+            NestRequest::Place(position) => self.place_sequence(position),
+        };
+        if let Err(error) = result {
+            self.session_editor.status = error.into();
+        }
+    }
+
+    /// Put another sequence into the open one, its sound on the targeted
+    /// audio track.
+    fn place_sequence(&mut self, position: usize) -> Result<(), &'static str> {
+        self.identify_sequences();
+        let index = position - usize::from(position > self.active_sequence);
+        let inner = &self.parked.get(index).ok_or("Pick a sequence")?.sequence;
+        let rate = self.sequence.rate();
+        let duration = rate.frames_round(inner.rate().seconds(inner.duration()));
+        if duration == 0 {
+            return Err("That sequence is empty");
+        }
+        let editor = &mut self.session_editor;
+        let start = self.sequence.mark_in.unwrap_or(editor.frame);
+        let kind = ClipKind::Sequence(inner.id);
+        let clip = |track| plain_clip(kind, &inner.name, track, start, duration);
+        let sound = inner.clips.iter().any(|clip| is_audio(clip.track));
+        let mut clips = vec![clip(editor.target)];
+        clips.extend(editor.audio_target.filter(|_| sound).map(clip));
+        editor.run(&mut self.sequence, Command::Overwrite(clips));
+        Ok(())
+    }
+
+    /// Move the selected clips into a new sequence and play it where they
+    /// were.
+    fn nest_selection(&mut self) -> Result<(), &'static str> {
+        if self.parked.len() + 1 >= virtual_io::MAX_SEQUENCES {
+            return Err("The project has no room for another sequence");
+        }
+        self.identify_sequences();
+        let editor = &mut self.session_editor;
+        let selection = editor.group(&self.sequence, &editor.selection);
+        let chosen: Vec<SequenceClip> = self
+            .sequence
+            .clips
+            .iter()
+            .filter(|clip| selection.contains(&clip.id))
+            .cloned()
+            .collect();
+        if chosen.is_empty() {
+            return Err("Select the clips to nest");
+        }
+        if chosen.iter().any(|clip| self.sequence.locked(clip.track)) {
+            return Err("Unlock the tracks of the selected clips first");
+        }
+        let start = chosen.iter().map(|clip| clip.start).min().unwrap_or(0);
+        let end = chosen.iter().map(SequenceClip::end).max().unwrap_or(0);
+        let used = self
+            .parked
+            .iter()
+            .map(|parked| parked.sequence.id)
+            .chain([self.sequence.id]);
+        let id = used.max().unwrap_or(0) + 1;
+        let mut inner = ShowSequence {
+            id,
+            name: format!("Nested {}", self.parked.len() + 1),
+            clips: chosen.clone(),
+            markers: Vec::new(),
+            mark_in: None,
+            mark_out: None,
+            ..self.sequence.clone()
+        };
+        for track in inner.tracks.iter_mut().chain(&mut inner.audio_tracks) {
+            (track.locked, track.muted, track.solo) = (false, false, false);
+        }
+        for clip in &mut inner.clips {
+            clip.start -= start;
+        }
+        inner.normalize_links();
+        inner.settle_transitions(&|_| None);
+        let mut next = self.sequence.clone();
+        next.clips.retain(|clip| !selection.contains(&clip.id));
+        // The lowest track the clips came from that is clear for all of it.
+        let place = |audio: bool| -> Result<Option<u8>, &'static str> {
+            let mut tracks: Vec<u8> = chosen
+                .iter()
+                .map(|clip| clip.track)
+                .filter(|track| is_audio(*track) == audio)
+                .collect();
+            tracks.sort_unstable();
+            if tracks.is_empty() {
+                return Ok(None);
+            }
+            let clear = |track: &u8| {
+                !next
+                    .clips
+                    .iter()
+                    .any(|clip| clip.track == *track && clip.start < end && start < clip.end())
+            };
+            tracks
+                .into_iter()
+                .find(clear)
+                .map(Some)
+                .ok_or("Other clips on the same tracks lie between the selected ones")
+        };
+        let kind = ClipKind::Sequence(id);
+        let placed = [place(false)?, place(true)?];
+        let link = next.next_link();
+        let mut select = Vec::new();
+        for track in placed.into_iter().flatten() {
+            let mut clip = plain_clip(kind, &inner.name, track, start, end - start);
+            clip.id = next.next_id();
+            clip.link = if placed.iter().flatten().count() > 1 {
+                link
+            } else {
+                0
+            };
+            select.push(clip.id);
+            next.clips.push(clip);
+        }
+        let position = self.active_sequence.min(self.parked.len());
+        self.parked.insert(position, ParkedSequence::new(inner));
+        self.sync_editor();
+        if self.session_editor.commit(&mut self.sequence, next) {
+            self.session_editor.selection = select;
+        } else {
+            self.parked.remove(position);
+            self.sync_editor();
+        }
+        Ok(())
+    }
+
+    /// Whether the sequence a clip plays has nothing on screen at a frame of
+    /// the open one, and no transition needs its picture.
+    pub(crate) fn nested_frame_is_empty(&self, id: u64, clip: &SequenceClip, frame: u64) -> bool {
+        self.sequence.transition_at(clip.track, frame).is_none()
+            && self.other_sequence(id).is_none_or(|sequence| {
+                let at = clip.source_at(frame.saturating_sub(clip.start));
+                let at = self.sequence.rate().convert(at, sequence.rate());
+                !crate::sequence_render::shows_anything(sequence, at)
+            })
+    }
+
+    /// Tell the editor what it may nest and how long everything is.
+    pub(super) fn sync_editor(&mut self) {
+        self.session_editor.stills = self.media_pool.stills();
+        self.session_editor.lengths = self.media_pool.lengths();
+        let inside = |sequence: &ShowSequence| -> Vec<u64> {
+            sequence
+                .clips
+                .iter()
+                .filter_map(SequenceClip::nested)
+                .collect()
+        };
+        let direct: std::collections::HashMap<u64, Vec<u64>> = self
+            .parked
+            .iter()
+            .map(|parked| &parked.sequence)
+            .chain([&self.sequence])
+            .filter(|sequence| sequence.id != 0)
+            .map(|sequence| (sequence.id, inside(sequence)))
+            .collect();
+        /// Every sequence inside one, and the levels of them. Loops, which a
+        /// valid project has none of, end at the depth limit.
+        fn walk(
+            id: u64,
+            direct: &std::collections::HashMap<u64, Vec<u64>>,
+            depth: usize,
+        ) -> (Vec<u64>, usize) {
+            let (mut found, mut levels) = (Vec::new(), 0);
+            for child in direct.get(&id).into_iter().flatten() {
+                if depth < MAX_NESTING && !found.contains(child) {
+                    let (deeper, below) = walk(*child, direct, depth + 1);
+                    levels = levels.max(below + 1);
+                    found.push(*child);
+                    found.extend(deeper);
+                }
+            }
+            (found, levels)
+        }
+        let open = self.sequence.id;
+        let mut above = 0;
+        let others = self
+            .parked
+            .iter()
+            .map(|parked| &parked.sequence)
+            .filter(|sequence| sequence.id != 0)
+            .map(|sequence| {
+                let (found, levels) = walk(sequence.id, &direct, 0);
+                if open != 0 && found.contains(&open) {
+                    above = above.max(levels - walk(open, &direct, 0).1.min(levels));
+                }
+                let seconds = sequence.rate().seconds(sequence.duration());
+                (sequence.id, (seconds, found, levels))
+            })
+            .collect();
+        self.session_editor.nesting = Nesting { others, above };
+    }
+
     /// Sequence names in bin order, the open one at `active_sequence`.
     pub(crate) fn sequence_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
@@ -3276,12 +3795,14 @@ impl UiState {
         if !self.session_editor.can_edit() || self.parked.len() + 1 >= virtual_io::MAX_SEQUENCES {
             return false;
         }
-        let sequence = sequence.unwrap_or_else(|| ShowSequence {
+        let mut sequence = sequence.unwrap_or_else(|| ShowSequence {
             name: format!("Sequence {}", self.parked.len() + 2),
             fps: self.sequence.fps,
             fps_denominator: self.sequence.fps_denominator,
             ..Default::default()
         });
+        // A copy is another sequence, not the one it was made from.
+        sequence.id = 0;
         let position = self.active_sequence + 1;
         self.parked.insert(
             position.min(self.parked.len()),
@@ -3294,6 +3815,10 @@ impl UiState {
     /// Delete the open sequence and open its neighbour. The last one stays.
     pub(crate) fn delete_sequence(&mut self) -> bool {
         if !self.session_editor.can_edit() || self.parked.is_empty() {
+            return false;
+        }
+        let id = self.sequence.id;
+        if id != 0 && self.parked.iter().any(|parked| parked.nests(id)) {
             return false;
         }
         let position = self.active_sequence.min(self.parked.len() - 1);
@@ -3320,8 +3845,7 @@ impl UiState {
         if self.workspace != super::Workspace::Session || self.show_mode {
             return false;
         }
-        self.session_editor.stills = self.media_pool.stills();
-        self.session_editor.lengths = self.media_pool.lengths();
+        self.sync_editor();
         // A focused Source monitor takes transport and marking keys first.
         if self.source_key(code, modifiers) {
             return true;
@@ -3865,6 +4389,7 @@ mod tests {
             track: 0,
             asset: 1,
             legacy_slot: None,
+            kind: Default::default(),
             name: "Shot".into(),
             start,
             duration: 30,
@@ -5128,7 +5653,7 @@ mod tests {
         // Drawing changed nothing in the edit; the meter fell back.
         assert_eq!(state.sequence.clips[0].gain_cb, -60);
         assert!(state.audio_monitor.left < 1.4 && state.audio_monitor.enabled);
-        let voices = virtual_core::sequence_audio::voices(&state.sequence, 48_000);
+        let voices = virtual_core::sequence_audio::voices(&state.sequence, &[], 48_000);
         assert_eq!(voices.len(), 1);
         assert!((voices[0].gain - 10.0_f32.powf(-0.15)).abs() < 1e-4);
         assert_eq!(voices[0].fade_in, 24_000);
@@ -5136,7 +5661,7 @@ mod tests {
         state
             .session_editor
             .run(&mut state.sequence, Command::SetSpeed(50));
-        assert!(virtual_core::sequence_audio::voices(&state.sequence, 48_000).is_empty());
+        assert!(virtual_core::sequence_audio::voices(&state.sequence, &[], 48_000).is_empty());
         // Razor keeps the outer fade on each piece and none at the cut.
         state.session_editor.run(&mut state.sequence, Command::Undo);
         state.sequence.clips[0].fade_out = 10;
@@ -5416,5 +5941,105 @@ mod tests {
             signed_timecode(-31, ShowSequence::default().rate()),
             "−00:00:01:01"
         );
+    }
+
+    #[test]
+    fn a_selection_nests_opens_and_cannot_contain_itself() {
+        let mut state = session(vec![item(1, 10), item(2, 40), item(3, 90)]);
+        state.session_editor.selection = vec![1, 2];
+        state.nest(NestRequest::Selection);
+        // Two clips became one that covers the same time.
+        assert_eq!(state.sequence.clips.len(), 2);
+        let nest = state
+            .sequence
+            .clips
+            .iter()
+            .find(|clip| clip.nested().is_some())
+            .unwrap()
+            .clone();
+        let inner = &state.parked[0].sequence;
+        assert_eq!(nest.nested(), Some(inner.id));
+        assert_eq!(
+            inner
+                .clips
+                .iter()
+                .map(|clip| clip.start)
+                .collect::<Vec<_>>(),
+            [0, 30]
+        );
+        assert_eq!((nest.start, nest.duration), (10, inner.duration()));
+        assert_eq!(state.session_editor.selection, [nest.id]);
+        // It cannot grow past what is inside it.
+        let length = state.session_editor.source_length(state.sequence.rate());
+        assert_eq!(length(&nest), Some(inner.duration()));
+        drop(length);
+        // Undo brings the clips back; redo nests them again.
+        assert!(key(&mut state, KeyCode::KeyX));
+        let (seq, ed) = (&mut state.sequence, &mut state.session_editor);
+        ed.run(seq, Command::Undo);
+        assert_eq!(seq.clips.len(), 3);
+        ed.run(seq, Command::Redo);
+        assert_eq!(seq.clips.len(), 2);
+        // A sequence in use cannot be deleted, and one cannot hold itself.
+        let (outer, inside) = (state.sequence.id, nest.nested().unwrap());
+        state.nest(NestRequest::Open(inside));
+        assert_eq!(state.sequence.id, inside);
+        assert!(!state.delete_sequence());
+        let bin = state.sequence_names().len();
+        state.session_editor.frame = 200;
+        for position in 0..bin {
+            if position != state.active_sequence {
+                state.nest(NestRequest::Place(position));
+            }
+        }
+        assert!(
+            state
+                .sequence
+                .clips
+                .iter()
+                .all(|clip| clip.nested().is_none())
+        );
+        assert!(state.session_editor.status.contains("contain itself"));
+        // The outer one follows an edit inside.
+        state.sequence.clips.pop();
+        state.nest(NestRequest::Open(outer));
+        assert_eq!(state.sequence.id, outer);
+        state.sync_editor();
+        let length = state.session_editor.source_length(state.sequence.rate());
+        assert!(length(&nest).unwrap() < nest.duration);
+    }
+
+    #[test]
+    fn an_adjustment_layer_goes_above_what_it_treats() {
+        let mut state = session(vec![item(1, 10), item(2, 40)]);
+        let shot = state.sequence.clips[0].clone();
+        state.session_editor.frame = shot.start + 2;
+        let (seq, ed) = (&mut state.sequence, &mut state.session_editor);
+        ed.run(seq, Command::AddAdjustment);
+        let layer = seq
+            .clips
+            .iter()
+            .find(|clip| clip.is_adjustment())
+            .unwrap()
+            .clone();
+        assert_eq!((layer.start, layer.end()), (shot.start, shot.end()));
+        assert_eq!(layer.track, shot.track + 1);
+        // Another over the same time takes the next track.
+        ed.frame = shot.start + 2;
+        ed.run(seq, Command::AddAdjustment);
+        assert_eq!(
+            seq.clips.iter().filter(|clip| clip.is_adjustment()).count(),
+            2
+        );
+        // With every track above taken or unrouted there is nowhere to go.
+        for track in &mut seq.tracks[2..] {
+            track.deck = Some(0);
+        }
+        seq.clips.retain(|clip| clip.track < 2);
+        let before = seq.clips.len();
+        ed.frame = shot.start + 2;
+        ed.run(seq, Command::AddAdjustment);
+        assert_eq!(seq.clips.len(), before);
+        assert!(ed.status.contains("deck of its own"), "{}", ed.status);
     }
 }

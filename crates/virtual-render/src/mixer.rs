@@ -11,9 +11,14 @@ use virtual_hap::CompressedPlaneFormat;
 use virtual_media::{RgbaFrame, VideoFramePayload};
 
 use crate::crossing::{CrossingTargets, DeckCrossing, PICTURES};
-use crate::deck_effect::{DeckEffectPass, DeckEffectRuntime};
+use crate::deck_effect::{DECK_FORMAT, DeckEffectRuntime, DeckStage, color_target};
 use crate::generator::GeneratorTexture;
-use crate::{CompressedTexture, DeckPackageSlot, UploadError};
+use crate::{CompressedTexture, DeckPackageSlot, EffectFileKind, EffectFileStatus, UploadError};
+
+const MIXER_SHADER: &str = concat!(
+    include_str!("../shaders/blend.wgsl"),
+    include_str!("../shaders/mixer.wgsl")
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -77,7 +82,8 @@ struct MixerGlobals {
     blackout: u32,
     /// Deck composited over the crossfaded mix; 4 means none.
     pinned_deck: u32,
-    _padding_b: u32,
+    /// One bit per deck that treats the mix under it.
+    adjustment_mask: u32,
     deck_override_mask: [u32; 4],
     layer_order: [u32; 4],
 }
@@ -685,6 +691,9 @@ pub struct MixerParams {
     pub layer_order: [u8; 4],
     /// Deck drawn over the crossfaded mix, unaffected by the crossfader.
     pub pinned_deck: Option<u8>,
+    /// Decks that treat what the audience sees under them, both sides of the
+    /// crossfader together, instead of a picture of their own.
+    pub adjustments: [bool; 4],
     pub transforms: [DeckTransform; 4],
     pub blend_modes: [LayerBlendMode; 4],
     pub output_aspect: f32,
@@ -1145,6 +1154,7 @@ impl Default for MixerParams {
             crossfade_gains: [1.0, 0.0],
             layer_order: DEFAULT_LAYER_ORDER,
             pinned_deck: None,
+            adjustments: [false; 4],
             transforms: [DeckTransform::default(); 4],
             blend_modes: [LayerBlendMode::Normal; 4],
             output_aspect: 1.0,
@@ -1209,12 +1219,14 @@ struct DeckSource {
 
 struct DeckPackageTargets {
     extent: [u32; 2],
-    _input_texture: wgpu::Texture,
+    /// A deck's picture in its place, on its way into its effect.
     input_view: wgpu::TextureView,
-    _output_textures: [wgpu::Texture; 4],
+    /// What the audience sees under the deck being worked on.
+    below_view: wgpu::TextureView,
     output_views: [wgpu::TextureView; 4],
     override_bind_group: wgpu::BindGroup,
-    passes: [DeckEffectPass; 4],
+    /// The layers below in place of every deck's picture, for adjustments.
+    below_bind_group: wgpu::BindGroup,
 }
 
 /// Per-frame accounting for the bounded deck-package branch. This makes it
@@ -1390,6 +1402,7 @@ pub struct FourDeckCompositor {
     pipeline: wgpu::RenderPipeline,
     deck_override_pipeline: wgpu::RenderPipeline,
     deck_layer_pipelines: [wgpu::RenderPipeline; 4],
+    below_pipelines: [wgpu::RenderPipeline; 4],
     layout: wgpu::BindGroupLayout,
     deck_override_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -1417,7 +1430,7 @@ impl FourDeckCompositor {
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("four-deck-mixer"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/mixer.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(MIXER_SHADER.into()),
         });
         let mut entries = Vec::with_capacity(10);
         entries.push(sampler_layout_entry(0));
@@ -1475,8 +1488,19 @@ impl FourDeckCompositor {
                     &pipeline_layout,
                     &shader,
                     entry,
-                    output_format,
+                    DECK_FORMAT,
                     "virtual-deck-precomposition-pipeline",
+                )
+            });
+        let below_pipelines =
+            ["fs_below_a", "fs_below_b", "fs_below_c", "fs_below_d"].map(|entry| {
+                create_mixer_pipeline(
+                    device,
+                    &override_pipeline_layout,
+                    &shader,
+                    entry,
+                    DECK_FORMAT,
+                    "virtual-layers-below-pipeline",
                 )
             });
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1495,13 +1519,14 @@ impl FourDeckCompositor {
         });
         let transparent = solid_texture(device, queue, [0, 0, 0, 0], "transparent-source");
         let opaque_alpha = solid_texture(device, queue, [255; 4], "opaque-alpha");
-        let deck_effects = DeckEffectRuntime::new(device, output_format);
+        let deck_effects = DeckEffectRuntime::new(device, queue);
         let deck_package_timer = DeckPackageTimer::new(device, queue);
 
         Self {
             pipeline,
             deck_override_pipeline,
             deck_layer_pipelines,
+            below_pipelines,
             layout,
             deck_override_layout,
             sampler,
@@ -1544,36 +1569,18 @@ impl FourDeckCompositor {
         {
             return;
         }
-        let make_texture = |label| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: extent[0],
-                    height: extent[1],
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.output_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-        };
-        let input_texture = make_texture("virtual-deck-package-input");
-        let input_view = input_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_textures = std::array::from_fn(|index| {
-            make_texture(match index {
-                0 => "virtual-deck-a-package-output",
-                1 => "virtual-deck-b-package-output",
-                2 => "virtual-deck-c-package-output",
-                _ => "virtual-deck-d-package-output",
-            })
-        });
-        let output_views = output_textures
-            .each_ref()
-            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        let target = |label| color_target(device, label, extent, DECK_FORMAT);
+        let input_view = target("virtual-deck-effect-input");
+        let below_view = target("virtual-layers-below");
+        let output_views = [
+            "virtual-deck-a-effect-output",
+            "virtual-deck-b-effect-output",
+            "virtual-deck-c-effect-output",
+            "virtual-deck-d-effect-output",
+        ]
+        .map(target);
+        let below_bind_group =
+            self.bind_sources(device, [&below_view; 4], [self.opaque_alpha.view(); 4]);
         let override_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("four-deck-mixer-override-bind-group"),
             layout: &self.deck_override_layout,
@@ -1584,16 +1591,65 @@ impl FourDeckCompositor {
                 texture_entry(3, &output_views[3]),
             ],
         });
-        let passes = self.deck_effects.create_passes(device, &input_view);
         self.deck_package_targets = Some(DeckPackageTargets {
             extent,
-            _input_texture: input_texture,
             input_view,
-            _output_textures: output_textures,
+            below_view,
             output_views,
             override_bind_group,
-            passes,
+            below_bind_group,
         });
+    }
+
+    /// Show one node of a deck's patch in [`Self::patch_preview`]. The deck is
+    /// worked on while this is set even if the audience cannot see it.
+    pub fn set_patch_preview(
+        &mut self,
+        device: &wgpu::Device,
+        node: Option<(usize, virtual_graph::NodeId)>,
+    ) {
+        self.deck_effects.set_preview(device, node);
+    }
+
+    pub fn patch_preview(&self) -> Option<&wgpu::TextureView> {
+        self.deck_effects.preview_view()
+    }
+
+    /// [`Self::patch_preview`] with its values as stored, for an interface that
+    /// works on encoded colors.
+    pub fn patch_preview_ui(&self) -> Option<wgpu::TextureView> {
+        self.patch_preview().map(|view| {
+            view.texture().create_view(&wgpu::TextureViewDescriptor {
+                format: Some(view.texture().format().remove_srgb_suffix()),
+                ..Default::default()
+            })
+        })
+    }
+
+    /// Why a deck runs an older version of its patch, or none.
+    pub fn patch_problem(&self, deck: usize) -> Option<&str> {
+        self.deck_effects.patch_problem(deck)
+    }
+
+    pub fn effect_file_status(
+        &self,
+        kind: EffectFileKind,
+        path: &std::path::Path,
+    ) -> Option<&EffectFileStatus> {
+        self.deck_effects.file_status(kind, path)
+    }
+
+    /// Wait until the files these effects read are loaded, or known not to
+    /// load. For renders that must not start without them.
+    pub fn load_effect_files(&mut self, packages: &[DeckPackageSlot; 4]) {
+        let extent = self.deck_package_targets.as_ref().map(|t| t.extent);
+        for (deck, slot) in packages.iter().enumerate() {
+            if slot.active() {
+                self.deck_effects
+                    .prepare(deck, slot, extent.unwrap_or([1; 2]));
+            }
+        }
+        self.deck_effects.finish_loading_files();
     }
 
     pub fn watch_deck_effect_manifests(&mut self, paths: Vec<PathBuf>) {
@@ -1838,51 +1894,59 @@ impl FourDeckCompositor {
         params: MixerParams,
         deck_packages: &[DeckPackageSlot; 4],
     ) {
-        let kinds = std::array::from_fn(|index| self.source(index).map_or(0, |source| source.kind));
+        let adjustments = params.adjustments;
+        let kinds = std::array::from_fn(|index| {
+            self.source(index)
+                .filter(|_| !adjustments[index])
+                .map_or(0, |source| source.kind)
+        });
         let effects = params.effects.map(DeckEffects::sanitized);
         let transforms = params.transforms.map(DeckTransform::sanitized);
         let any_solo = params.solo.into_iter().any(|solo| solo);
+        let present: [bool; 4] =
+            std::array::from_fn(|index| adjustments[index] || self.source(index).is_some());
         let levels = std::array::from_fn(|index| {
-            if params.bypassed[index] || (any_solo && !params.solo[index]) {
+            let level = if params.bypassed[index] || (any_solo && !params.solo[index]) {
                 0.0
             } else {
                 params.levels[index]
+            };
+            // Too little to see, but enough for the deck to be worked on.
+            if self.deck_effects.previews(index) && present[index] {
+                f32::max(level, 1e-6)
+            } else {
+                level
             }
         });
-        let targets_ready = self.deck_package_targets.is_some();
+        let extent = self.deck_package_targets.as_ref().map(|t| t.extent);
+        self.deck_effects.begin();
         let mut package_stats = DeckPackageFrameStats::default();
+        let mut runs = [false; 4];
         for index in 0..4 {
-            if deck_packages[index].package_id.is_empty() {
+            let slot = &deck_packages[index];
+            if slot.package_id.is_empty() {
                 continue;
             }
             package_stats.selected += 1;
-            if !deck_packages[index].active() {
+            if !slot.active() {
                 package_stats.bypassed_or_dry += 1;
-            } else if params.blackout || levels[index] <= 0.0 || self.source(index).is_none() {
+            } else if params.blackout || levels[index] <= 0.0 || !present[index] {
                 package_stats.culled_invisible += 1;
-            } else if !targets_ready
-                || !self
-                    .deck_effects
-                    .is_loaded(&deck_packages[index].package_id)
-            {
-                package_stats.unavailable += 1;
-            } else {
+            } else if extent.is_some_and(|extent| self.deck_effects.prepare(index, slot, extent)) {
                 package_stats.executed += 1;
+                runs[index] = true;
+            } else {
+                package_stats.unavailable += 1;
             }
         }
         self.deck_package_frame_stats = package_stats;
-        let deck_override_mask = std::array::from_fn(|index| {
-            u32::from(
-                targets_ready
-                    && !params.blackout
-                    && levels[index] > 0.0
-                    && self.source(index).is_some()
-                    && deck_packages[index].active()
-                    && self
-                        .deck_effects
-                        .is_loaded(&deck_packages[index].package_id),
-            )
+        // Decks that are worked on ahead of the mix.
+        let precomposed: [bool; 4] = std::array::from_fn(|index| {
+            runs[index]
+                || adjustments[index] && extent.is_some() && !params.blackout && levels[index] > 0.0
         });
+        let order = sanitized_layer_order(params.layer_order);
+        let pinned = params.pinned_deck.filter(|deck| *deck < 4);
         let float_values = |read: fn(DeckEffects) -> f32| effects.map(read);
         let slot_groups = |slot: usize| {
             effects.map(|effect| match effect.slots[slot].group {
@@ -1966,74 +2030,35 @@ impl FourDeckCompositor {
                     1.0
                 },
                 blackout: u32::from(params.blackout),
-                pinned_deck: params
-                    .pinned_deck
-                    .filter(|deck| *deck < 4)
-                    .map_or(4, u32::from),
-                _padding_b: 0,
-                deck_override_mask,
-                layer_order: sanitized_layer_order(params.layer_order).map(u32::from),
+                pinned_deck: pinned.map_or(4, u32::from),
+                // An adjustment that cannot be worked on is left out: without
+                // a picture of its own it is transparent.
+                adjustment_mask: (0..4)
+                    .filter(|index| adjustments[*index] && precomposed[*index])
+                    .map(|index| 1 << index)
+                    .sum(),
+                deck_override_mask: precomposed.map(u32::from),
+                layer_order: order.map(u32::from),
             }),
         );
         if self.bind_group.is_none() {
             self.bind_group = Some(self.create_bind_group(device));
         }
-        if deck_override_mask.into_iter().any(|active| active != 0) {
-            let source_bind_group = self.bind_group.as_ref().unwrap();
-            let targets = self.deck_package_targets.as_ref().unwrap();
-            let mut timed_decks = Vec::with_capacity(4);
-            for index in 0..4 {
-                if deck_override_mask[index] == 0 {
-                    continue;
-                }
-                {
-                    let timestamp_writes = self
-                        .deck_package_timer
-                        .as_ref()
-                        .map(|timer| timer.timestamp_writes(timed_decks.len() as u32, false));
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("virtual-deck-precomposition-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &targets.input_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(&self.deck_layer_pipelines[index]);
-                    pass.set_bind_group(0, source_bind_group, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                let source_extent = self
-                    .source(index)
-                    .map_or([1, 1], |source| source.primary.extent());
-                let package_executed = self.deck_effects.draw(
-                    queue,
-                    encoder,
-                    &targets.passes[index],
-                    &targets.output_views[index],
-                    &deck_packages[index],
-                    index,
-                    source_extent,
-                    targets.extent,
-                    params.time_seconds,
-                    self.deck_package_timer
-                        .as_ref()
-                        .map(|timer| timer.timestamp_writes(timed_decks.len() as u32, true)),
-                );
-                debug_assert!(package_executed);
-                timed_decks.push(index as u8);
-            }
-            if let Some(timer) = &mut self.deck_package_timer {
-                timer.resolve(encoder, &timed_decks);
-            }
+        if precomposed.contains(&true) {
+            self.precompose(
+                device,
+                queue,
+                encoder,
+                deck_packages,
+                &Precomposition {
+                    decks: precomposed,
+                    runs,
+                    adjustments,
+                    order,
+                    pinned,
+                    time_seconds: params.time_seconds,
+                },
+            );
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("four-deck-mixer-pass"),
@@ -2051,7 +2076,7 @@ impl FourDeckCompositor {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let uses_deck_overrides = deck_override_mask.into_iter().any(|active| active != 0);
+        let uses_deck_overrides = precomposed.contains(&true);
         pass.set_pipeline(if uses_deck_overrides {
             &self.deck_override_pipeline
         } else {
@@ -2072,9 +2097,108 @@ impl FourDeckCompositor {
         pass.draw(0..3, 0..1);
     }
 
+    /// Finish decks that need more than the mixer's one pass, from the
+    /// lowest layer to the highest, so that each finds the ones under it done.
+    fn precompose(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        packages: &[DeckPackageSlot; 4],
+        plan: &Precomposition,
+    ) {
+        let extents: [[u32; 2]; 4] = std::array::from_fn(|index| {
+            self.source(index)
+                .map_or([1, 1], |source| source.primary.extent())
+        });
+        let targets = self.deck_package_targets.as_ref().unwrap();
+        let sources = self.bind_group.as_ref().unwrap();
+        let mut timed_decks = Vec::with_capacity(4);
+        let from_below = plan
+            .order
+            .into_iter()
+            .filter(|deck| plan.pinned != Some(*deck))
+            .chain(plan.pinned)
+            .map(usize::from)
+            .filter(|index| plan.decks[*index]);
+        for index in from_below {
+            let slot = &packages[index];
+            let adjusts = plan.adjustments[index];
+            let reads_below = plan.runs[index] && self.deck_effects.reads_below(index, slot);
+            if adjusts || reads_below {
+                fullscreen_pass(
+                    encoder,
+                    "virtual-layers-below-pass",
+                    &targets.below_view,
+                    &self.below_pipelines[index],
+                    &[sources, &targets.override_bind_group],
+                    None,
+                );
+            }
+            let timer = self
+                .deck_package_timer
+                .as_ref()
+                .filter(|_| plan.runs[index]);
+            let ordinal = timed_decks.len() as u32;
+            fullscreen_pass(
+                encoder,
+                "virtual-deck-precomposition-pass",
+                if plan.runs[index] {
+                    &targets.input_view
+                } else {
+                    &targets.output_views[index]
+                },
+                &self.deck_layer_pipelines[index],
+                &[if adjusts {
+                    &targets.below_bind_group
+                } else {
+                    sources
+                }],
+                timer.map(|timer| timer.timestamp_writes(ordinal, false)),
+            );
+            if plan.runs[index] {
+                self.deck_effects.run(
+                    device,
+                    queue,
+                    encoder,
+                    slot,
+                    DeckStage {
+                        deck: index,
+                        source_extent: if adjusts {
+                            targets.extent
+                        } else {
+                            extents[index]
+                        },
+                        extent: targets.extent,
+                        time_seconds: plan.time_seconds,
+                        input: &targets.input_view,
+                        below: (adjusts || reads_below).then_some(&targets.below_view),
+                        output: &targets.output_views[index],
+                        timestamps: timer.map(|timer| timer.timestamp_writes(ordinal, true)),
+                    },
+                );
+                timed_decks.push(index as u8);
+            }
+        }
+        if let Some(timer) = &mut self.deck_package_timer {
+            timer.resolve(encoder, &timed_decks);
+        }
+    }
+
     fn create_bind_group(&self, device: &wgpu::Device) -> wgpu::BindGroup {
-        let primary = std::array::from_fn::<_, 4, _>(|i| self.primary_view(i));
-        let alpha = std::array::from_fn::<_, 4, _>(|i| self.alpha_view(i));
+        self.bind_sources(
+            device,
+            std::array::from_fn(|index| self.primary_view(index)),
+            std::array::from_fn(|index| self.alpha_view(index)),
+        )
+    }
+
+    fn bind_sources(
+        &self,
+        device: &wgpu::Device,
+        primary: [&wgpu::TextureView; 4],
+        alpha: [&wgpu::TextureView; 4],
+    ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("four-deck-mixer-bind-group"),
             layout: &self.layout,
@@ -2109,6 +2233,48 @@ impl FourDeckCompositor {
             .and_then(|source| source.secondary.as_ref())
             .map_or(self.opaque_alpha.view(), TextureResource::view)
     }
+}
+
+/// Which decks are worked on ahead of the mix, and how.
+struct Precomposition {
+    decks: [bool; 4],
+    /// Decks with an effect to run.
+    runs: [bool; 4],
+    adjustments: [bool; 4],
+    order: [u8; 4],
+    pinned: Option<u8>,
+    time_seconds: f32,
+}
+
+fn fullscreen_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    target: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline,
+    groups: &[&wgpu::BindGroup],
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    for (index, group) in groups.iter().enumerate() {
+        pass.set_bind_group(index as u32, *group, &[]);
+    }
+    pass.draw(0..3, 0..1);
 }
 
 fn create_mixer_pipeline(
@@ -2310,8 +2476,7 @@ mod tests {
 
     #[test]
     fn mixer_shader_parses_and_validates_without_a_gpu_adapter() {
-        let module = naga::front::wgsl::parse_str(include_str!("../shaders/mixer.wgsl"))
-            .expect("parse mixer shader");
+        let module = naga::front::wgsl::parse_str(MIXER_SHADER).expect("parse mixer shader");
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),

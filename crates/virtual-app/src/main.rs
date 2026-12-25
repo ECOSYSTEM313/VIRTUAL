@@ -4,6 +4,7 @@ mod actions;
 mod audition;
 mod cues;
 mod devices;
+mod effect_places;
 mod effects;
 mod link;
 mod media;
@@ -11,6 +12,7 @@ mod mix;
 mod ndi;
 mod osc;
 mod output;
+mod patches;
 mod paths;
 mod playback;
 mod pool;
@@ -109,7 +111,12 @@ struct State {
     compositor: FourDeckCompositor,
     screen_color_finder: virtual_render::ScreenColorFinder,
     /// The deck whose screen color the operator asked for.
-    screen_color_wanted: Option<DeckId>,
+    screen_color_wanted: Option<effect_places::EffectPlace>,
+    /// The key the finder is looking on behalf of.
+    screen_color_place: Option<effect_places::EffectPlace>,
+    plate_job: Option<effect_places::PlateJob>,
+    /// The program's copy for the scopes, while they are open.
+    program_tap: Option<virtual_render::ProgramTap>,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     sequence_export: Option<sequence::TimelineExport>,
@@ -400,7 +407,7 @@ impl State {
         if self.ui.session_key(code, self.modifiers) {
             return;
         }
-        if self.ui.cue_undo_key(code, self.modifiers) {
+        if self.ui.cue_undo_key(code, self.modifiers) || self.ui.node_key(code, self.modifiers) {
             return;
         }
         let now = Instant::now();
@@ -611,7 +618,8 @@ impl State {
         let output_surface =
             gpu.create_surface(output_window.clone(), output_size.width, output_size.height)?;
         let program = ProgramTarget::new(&gpu.device, [1920, 1080]);
-        let mut master_effect_processor = MasterEffectProcessor::new(&gpu.device, &program);
+        let mut master_effect_processor =
+            MasterEffectProcessor::new(&gpu.device, &gpu.queue, &program);
         let mut effect_manifest_paths = vec![PathBuf::from(&ui.effect_manifest_path)];
         effect_manifest_paths.extend(
             ui.effect_packages
@@ -755,6 +763,9 @@ impl State {
             operator_presenter,
             screen_color_finder,
             screen_color_wanted: None,
+            screen_color_place: None,
+            plate_job: None,
+            program_tap: None,
             compositor,
             egui_state,
             egui_renderer,
@@ -876,7 +887,9 @@ impl State {
             self.ui.deck_effect_reload_status =
                 self.compositor.deck_effect_reload_status().to_owned();
         }
-        self.sync_screen_color();
+        self.sync_screen_color(Instant::now());
+        self.poll_clean_plate(Instant::now());
+        self.sync_effect_files();
         self.ui.effect_reload_failed = self.master_effect_processor.has_reload_errors();
         self.ui.deck_effect_reload_failed = self.compositor.has_deck_effect_reload_errors();
         self.poll_sequence_export();
@@ -1184,6 +1197,7 @@ impl State {
                 label: Some("frame"),
             });
 
+        self.sync_patch_preview();
         let master_effects_active = !self.ui.blackout && self.ui.master_effects.active();
         if !master_effects_active {
             self.master_effect_processor.reset_history();
@@ -1202,30 +1216,33 @@ impl State {
                         let audio_sources = self.audio_snapshot.analysis.modulation_sources();
                         let deck_packages = std::array::from_fn(|index| {
                             let slot = &self.ui.deck_packages[index];
-                            let schema = self
-                                .ui
-                                .deck_effect_packages
-                                .iter()
-                                .find(|package| package.id == slot.package_id)
-                                .map_or(&[][..], |package| package.parameters.as_slice());
                             slot.modulated(
                                 self.ui.lfos[index].source_values_with_audio(
                                     effect_time,
                                     beat_position,
                                     audio_sources,
                                 ),
-                                schema,
+                                &self.ui.deck_parameters(index),
                             )
                         });
                         let mut params = MixerParams {
                             levels: std::array::from_fn(|index| {
                                 let deck = self.mixer.deck(DeckId::ALL[index]);
-                                if matches!(
-                                    deck.state,
-                                    DeckState::Ready(_)
-                                        | DeckState::Live(_)
-                                        | DeckState::Generator(_)
-                                ) {
+                                // An adjustment and a nested sequence need no
+                                // source on the deck itself.
+                                let own = self
+                                    .live_clip(index)
+                                    .map_or(self.ui.adjustments[index], |clip| {
+                                        !clip.kind.is_media()
+                                    });
+                                if own
+                                    || matches!(
+                                        deck.state,
+                                        DeckState::Ready(_)
+                                            | DeckState::Live(_)
+                                            | DeckState::Generator(_)
+                                    )
+                                {
                                     deck.level
                                 } else {
                                     0.0
@@ -1233,6 +1250,10 @@ impl State {
                             }),
                             solo: self.ui.solo,
                             bypassed: self.ui.bypassed,
+                            adjustments: std::array::from_fn(|index| {
+                                self.live_clip(index)
+                                    .map_or(self.ui.adjustments[index], |clip| clip.is_adjustment())
+                            }),
                             buses: std::array::from_fn(|index| {
                                 match self.mixer.deck(DeckId::ALL[index]).bus {
                                     CrossfadeBus::Left => MixerBus::A,
@@ -1332,6 +1353,7 @@ impl State {
             }
         }
 
+        self.sync_scopes(&mut encoder);
         let (width, height) = self.gpu.size();
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [width, height],

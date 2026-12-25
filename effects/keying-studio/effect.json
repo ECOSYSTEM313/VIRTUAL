@@ -3,7 +3,7 @@
   "version": 2,
   "id": "keying-studio",
   "name": "Keying Studio",
-  "description": "Cut a subject out of a green or blue screen, or drop dark or bright areas. Clean the matte, remove spill and mask off the studio.",
+  "description": "Cut a subject out of a green or blue screen, a clean plate, or dark or bright areas. Clean the matte, remove spill, mask off the studio and wrap the background's light around the edge.",
   "role": "effect",
   "targets": [
     "deck"
@@ -48,7 +48,7 @@
       "id": "method",
       "label": "Remove",
       "minimum": 0,
-      "maximum": 3,
+      "maximum": 4,
       "default": 0,
       "group": "Key",
       "control": "choice",
@@ -68,6 +68,10 @@
         {
           "label": "Bright areas",
           "value": 3
+        },
+        {
+          "label": "The clean plate",
+          "value": 4
         }
       ]
     },
@@ -292,6 +296,30 @@
       "maximum": 0.5,
       "default": 0.02,
       "group": "Holdout"
+    },
+    {
+      "id": "ignore-shadows",
+      "label": "Ignore shadows",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0.5,
+      "group": "Clean plate"
+    },
+    {
+      "id": "wrap",
+      "label": "Light wrap",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0,
+      "group": "Light wrap"
+    },
+    {
+      "id": "wrap-width",
+      "label": "Wrap width",
+      "minimum": 1,
+      "maximum": 60,
+      "default": 16,
+      "group": "Light wrap"
     }
   ],
   "presets": [
@@ -394,6 +422,33 @@
         "edge-repair": 0,
         "spill-light": 0
       }
+    },
+    {
+      "id": "clean-plate",
+      "label": "Clean plate",
+      "description": "Keeps what is not in the clean plate. Take the plate first, with the subject out of the picture.",
+      "values": {
+        "method": 4,
+        "tolerance": 0.06,
+        "softness": 0.08,
+        "ignore-shadows": 0.5,
+        "clip-low": 0.05,
+        "clip-high": 0.1,
+        "grow": 0,
+        "feather": 1,
+        "edge-repair": 0,
+        "spill": 0,
+        "spill-light": 0
+      }
     }
-  ]
+  ],
+  "resources": {
+    "layers_below": {
+      "while": "wrap"
+    },
+    "picture": {
+      "label": "Clean plate",
+      "description": "The shot without its subject. Everything that differs from it is kept."
+    }
+  }
 }

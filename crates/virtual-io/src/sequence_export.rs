@@ -1,7 +1,9 @@
 //! Source-edit interchange. Does not claim to bake VIRTUAL's GPU effects or buses.
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use virtual_core::sequence::{ShowSequence, is_audio, track_label};
+use virtual_core::sequence::{
+    ClipKind, ShowSequence, find_sequence, is_audio, nesting_problem, track_label,
+};
 use virtual_core::sequence_look::TransitionKind;
 
 fn time(frame: u64, rate: f64) -> Value {
@@ -23,11 +25,34 @@ fn file_url(path: &Path) -> String {
 }
 
 /// Every video track, then every audio track when the sequence has audio
-/// clips. Times are frame counts at the sequence's exact rate.
-pub fn sequence_otio(sequence: &ShowSequence, sources: &[(u64, PathBuf)]) -> Result<Value, String> {
-    sequence.validate().map_err(str::to_owned)?;
+/// clips. Times are frame counts at the sequence's exact rate. `sources` are
+/// the files of the pool assets the clips use, by asset. A nested sequence,
+/// found among `others`, becomes a stack inside its track.
+pub fn sequence_otio(
+    sequence: &ShowSequence,
+    others: &[ShowSequence],
+    sources: &[(u64, PathBuf)],
+) -> Result<Value, String> {
+    nesting_problem(sequence, others).map_err(str::to_owned)?;
     let rate = sequence.rate();
-    let fps = rate.fps();
+    Ok(
+        json!({"OTIO_SCHEMA":"Timeline.1", "name":sequence.name, "global_start_time":time(0,rate.fps()),
+        "metadata":{"virtual":{"export":"source_edits_only", "effects_baked":false,
+            "rate":{"numerator":rate.numerator,"denominator":rate.denominator},
+            "drop_frame":rate.drop_frame()}},
+        "tracks":stack("tracks", sequence, others, sources)?}),
+    )
+}
+
+/// A sequence's tracks, one above the other.
+fn stack(
+    name: &str,
+    sequence: &ShowSequence,
+    others: &[ShowSequence],
+    sources: &[(u64, PathBuf)],
+) -> Result<Value, String> {
+    sequence.validate().map_err(str::to_owned)?;
+    let fps = sequence.rate().fps();
     let mut tracks = Vec::new();
     let has_audio = sequence.clips.iter().any(|clip| is_audio(clip.track));
     for track in sequence
@@ -59,9 +84,45 @@ pub fn sequence_otio(sequence: &ShowSequence, sources: &[(u64, PathBuf)]) -> Res
                     "out_offset":time(transition.end - transition.cut, fps)}),
                 );
             }
+            let mut details = json!({"clip_id":clip.id,"asset":clip.asset,"link":clip.link,
+                "speed_percent":clip.speed,"source_frames":clip.source_used()});
+            // OTIO has no standard form for fades, gain, motion and effects:
+            // they travel as VIRTUAL's own metadata, for a person to rebuild.
+            if clip.fade_in > 0 || clip.fade_out > 0 {
+                details["fades"] = json!({"in":clip.fade_in,"out":clip.fade_out});
+            }
+            if clip.gain_cb != 0 {
+                details["gain_db"] = json!(f64::from(clip.gain_cb) / 10.0);
+            }
+            if !clip.look.is_empty() {
+                details["look"] = json!(clip.look);
+            }
+            cursor = clip.end();
+            match clip.kind {
+                ClipKind::Media => {}
+                // OTIO has no adjustment layers. A gap keeps the time and
+                // carries the settings.
+                ClipKind::Adjustment => {
+                    details["adjustment"] = json!(true);
+                    children.push(json!({"OTIO_SCHEMA":"Gap.1", "name":clip.name,
+                        "metadata":{"virtual":details}, "effects":[], "markers":[],
+                        "source_range":range(0,clip.duration,fps)}));
+                    continue;
+                }
+                ClipKind::Sequence(id) => {
+                    let child = find_sequence(others, id)
+                        .ok_or_else(|| format!("{}: its sequence is missing", clip.name))?;
+                    let mut nested = stack(&clip.name, child, others, sources)?;
+                    nested["source_range"] = range(clip.source_in, clip.duration, fps);
+                    nested["metadata"] = json!({"virtual":details});
+                    nested["enabled"] = json!(clip.enabled);
+                    children.push(nested);
+                    continue;
+                }
+            }
             let source = sources
                 .iter()
-                .find(|(id, _)| *id == clip.id)
+                .find(|(id, _)| *id == clip.asset)
                 .ok_or_else(|| format!("Missing source for {}", clip.name))?;
             if !source.1.is_absolute() {
                 return Err("Export sources must be resolved absolute paths".into());
@@ -76,25 +137,11 @@ pub fn sequence_otio(sequence: &ShowSequence, sources: &[(u64, PathBuf)]) -> Res
                 json!([{"OTIO_SCHEMA":"LinearTimeWarp.1", "name":"Speed", "effect_name":"LinearTimeWarp",
                     "time_scalar":f64::from(clip.speed) / 100.0, "metadata":{}}])
             };
-            let mut details = json!({"clip_id":clip.id,"asset":clip.asset,"link":clip.link,
-                "speed_percent":clip.speed,"source_frames":clip.source_used()});
-            // OTIO has no standard form for fades, gain, motion and effects:
-            // they travel as VIRTUAL's own metadata, for a person to rebuild.
-            if clip.fade_in > 0 || clip.fade_out > 0 {
-                details["fades"] = json!({"in":clip.fade_in,"out":clip.fade_out});
-            }
-            if clip.gain_cb != 0 {
-                details["gain_db"] = json!(f64::from(clip.gain_cb) / 10.0);
-            }
-            if !clip.look.is_empty() {
-                details["look"] = json!(clip.look);
-            }
             children.push(json!({"OTIO_SCHEMA":"Clip.2", "name":clip.name,
                 "metadata":{"virtual":details},
                 "effects":effects, "markers":[], "enabled":clip.enabled,
                 "source_range":range(clip.source_in,clip.duration,fps),
                 "active_media_reference_key":"DEFAULT_MEDIA", "media_references":{"DEFAULT_MEDIA":reference}}));
-            cursor = clip.end();
         }
         if cursor < sequence.duration() {
             children.push(
@@ -118,11 +165,8 @@ pub fn sequence_otio(sequence: &ShowSequence, sources: &[(u64, PathBuf)]) -> Res
         })
         .collect();
     Ok(
-        json!({"OTIO_SCHEMA":"Timeline.1", "name":sequence.name, "global_start_time":time(0,fps),
-        "metadata":{"virtual":{"export":"source_edits_only", "effects_baked":false,
-            "rate":{"numerator":rate.numerator,"denominator":rate.denominator},
-            "drop_frame":rate.drop_frame()}},
-        "tracks":{"OTIO_SCHEMA":"Stack.1", "name":"tracks", "source_range":null, "metadata":{}, "effects":[], "markers":markers,"children":tracks}}),
+        json!({"OTIO_SCHEMA":"Stack.1", "name":name, "source_range":null, "metadata":{}, "effects":[],
+        "markers":markers, "children":tracks}),
     )
 }
 
@@ -138,6 +182,7 @@ pub fn otio_omissions(sequence: &ShowSequence) -> Option<String> {
             count(&|clip| clip.fade_in > 0 || clip.fade_out > 0),
             "clip(s) with fades",
         ),
+        (count(&|clip| clip.is_adjustment()), "adjustment layer(s)"),
         (count(&|clip| clip.gain_cb != 0), "clip gain(s)"),
         (
             count(&|clip| {
@@ -158,6 +203,7 @@ pub fn otio_omissions(sequence: &ShowSequence) -> Option<String> {
 pub fn export_sequence_otio(
     path: &Path,
     sequence: &ShowSequence,
+    others: &[ShowSequence],
     sources: &[(u64, PathBuf)],
 ) -> Result<(), String> {
     use std::io::Write;
@@ -176,7 +222,7 @@ pub fn export_sequence_otio(
                 .map_err(|error| error.to_string())
         })
         .collect();
-    let value = sequence_otio(sequence, &resolved?)?;
+    let value = sequence_otio(sequence, others, &resolved?)?;
     // Unique sibling + rename: a failed write does not truncate an existing export.
     let temporary = path.with_extension(format!("otio-{}.tmp", crate::new_project_id()));
     let result = (|| {
@@ -208,6 +254,7 @@ mod tests {
             track: 0,
             asset: 1,
             legacy_slot: None,
+            kind: Default::default(),
             name: "Shot".into(),
             start: 30,
             duration: 60,
@@ -222,7 +269,7 @@ mod tests {
             transition: None,
             enabled: false,
         });
-        let doc = sequence_otio(&sequence, &[(1, PathBuf::from("/tmp/shot #1.mov"))]).unwrap();
+        let doc = sequence_otio(&sequence, &[], &[(1, PathBuf::from("/tmp/shot #1.mov"))]).unwrap();
         let children = &doc["tracks"]["children"][0]["children"];
         assert_eq!(children[0]["OTIO_SCHEMA"], "Gap.1");
         assert_eq!(children[0]["source_range"]["duration"]["value"], 30);
@@ -238,7 +285,7 @@ mod tests {
             false
         );
         assert_eq!(doc["tracks"]["children"].as_array().unwrap().len(), 4);
-        assert!(sequence_otio(&sequence, &[]).is_err());
+        assert!(sequence_otio(&sequence, &[], &[]).is_err());
     }
 
     #[test]
@@ -259,7 +306,7 @@ mod tests {
             .set_transition(2, TransitionKind::Dissolve, 15, &|_| None)
             .unwrap();
         assert_eq!(otio_omissions(&sequence), None);
-        let doc = sequence_otio(&sequence, &sources).unwrap();
+        let doc = sequence_otio(&sequence, &[], &sources).unwrap();
         let children = doc["tracks"]["children"][0]["children"].as_array().unwrap();
         assert_eq!(children.len(), 3);
         assert_eq!(children[1]["OTIO_SCHEMA"], "Transition.1");
@@ -278,7 +325,7 @@ mod tests {
             omitted,
             "1 clip look(s), 1 clip(s) with fades, 1 dip(s) or wipe(s)"
         );
-        let doc = sequence_otio(&sequence, &sources).unwrap();
+        let doc = sequence_otio(&sequence, &[], &sources).unwrap();
         let children = &doc["tracks"]["children"][0]["children"];
         assert_eq!(children[1]["transition_type"], "Custom_Transition");
         assert_eq!(children[0]["metadata"]["virtual"]["fades"]["in"], 10);
@@ -300,6 +347,7 @@ mod tests {
             track: 1,
             asset: 2,
             legacy_slot: None,
+            kind: Default::default(),
             name: "Take".into(),
             start: 30,
             duration: 60,
@@ -323,11 +371,8 @@ mod tests {
         };
         sequence.clips = vec![video, audio];
         sequence.add_track(false).unwrap();
-        let sources = [
-            (3, PathBuf::from("/tmp/take.mov")),
-            (5, PathBuf::from("/tmp/take.mov")),
-        ];
-        let doc = sequence_otio(&sequence, &sources).unwrap();
+        let sources = [(2, PathBuf::from("/tmp/take.mov"))];
+        let doc = sequence_otio(&sequence, &[], &sources).unwrap();
         let tracks = doc["tracks"]["children"].as_array().unwrap();
         // Five video tracks and four audio tracks.
         assert_eq!(tracks.len(), 9);
@@ -372,7 +417,7 @@ mod tests {
                 duration: 20,
                 color: 4,
             });
-        let warped = sequence_otio(&sequence, &sources).unwrap();
+        let warped = sequence_otio(&sequence, &[], &sources).unwrap();
         let clip = &warped["tracks"]["children"][1]["children"][1];
         assert_eq!(clip["effects"][0]["OTIO_SCHEMA"], "LinearTimeWarp.1");
         assert_eq!(clip["effects"][0]["time_scalar"], -0.5);
@@ -386,5 +431,48 @@ mod tests {
             tracks[1]["children"][2]["source_range"]["duration"]["value"],
             10
         );
+    }
+
+    #[test]
+    fn nested_sequences_export_as_stacks_and_adjustments_keep_their_time() {
+        use virtual_core::sequence_look::LookParam;
+        let shot = |id: u64, start: u64, asset: u64| -> SequenceClip {
+            serde_json::from_value(json!({"id":id, "track":0, "asset":asset, "name":"Shot",
+                "start":start, "duration":60, "source_in":10}))
+            .unwrap()
+        };
+        let child = ShowSequence {
+            id: 8,
+            fps: 24,
+            clips: vec![shot(1, 0, 3)],
+            ..Default::default()
+        };
+        let mut nest = shot(1, 0, 0);
+        nest.kind = ClipKind::Sequence(8);
+        let mut layer = shot(2, 60, 0);
+        layer.kind = ClipKind::Adjustment;
+        layer.look.set(LookParam::Contrast, 0, 1.5);
+        let parent = ShowSequence {
+            clips: vec![nest, layer, shot(3, 120, 3)],
+            ..Default::default()
+        };
+        let sources = [(3, PathBuf::from("/tmp/shot.mov"))];
+        let doc = sequence_otio(&parent, std::slice::from_ref(&child), &sources).unwrap();
+        let children = doc["tracks"]["children"][0]["children"].as_array().unwrap();
+        assert_eq!(children.len(), 3);
+        assert_eq!(children[0]["OTIO_SCHEMA"], "Stack.1");
+        assert_eq!(children[0]["source_range"]["start_time"]["value"], 10);
+        // The nested sequence keeps the rate it was cut at.
+        let inner = &children[0]["children"][0]["children"][0];
+        assert_eq!(inner["source_range"]["duration"]["rate"], 24.0);
+        assert_eq!(children[1]["OTIO_SCHEMA"], "Gap.1");
+        assert_eq!(children[1]["source_range"]["duration"]["value"], 60);
+        assert_eq!(children[1]["metadata"]["virtual"]["adjustment"], true);
+        assert!(
+            otio_omissions(&parent)
+                .unwrap()
+                .contains("1 adjustment layer(s)")
+        );
+        assert!(sequence_otio(&parent, &[], &sources).is_err());
     }
 }

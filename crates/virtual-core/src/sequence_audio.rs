@@ -7,7 +7,7 @@
 //! source positions all use that one conversion, so abutting clips meet on
 //! the same sample and a cut never drops or repeats one.
 
-use crate::sequence::{SequenceRate, ShowSequence, is_audio};
+use crate::sequence::{MAX_NESTING, SequenceRate, ShowSequence, find_sequence, is_audio};
 
 /// The mix is interleaved stereo.
 pub const MIX_CHANNELS: usize = 2;
@@ -32,26 +32,20 @@ pub fn gain(centibels: i16) -> f32 {
     10.0_f32.powf(f32::from(centibels) / 200.0)
 }
 
-/// One audio clip, in samples at the mix rate.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Voice {
-    pub clip: u64,
-    pub asset: u64,
-    /// Timeline samples the clip covers: `start..end`.
+/// How loud something is over its length, with a linear fade at each end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Envelope {
     pub start: i64,
     pub end: i64,
-    /// Source sample heard at `start`.
-    pub source: i64,
-    /// Clip gain times track gain.
     pub gain: f32,
     pub fade_in: i64,
     pub fade_out: i64,
 }
 
-impl Voice {
-    /// Gain at a timeline sample inside the clip, fades included. Fades are
-    /// linear and shortened to fit when together they exceed the clip.
-    pub fn level(&self, sample: i64) -> f32 {
+impl Envelope {
+    /// Gain at a timeline sample inside the range. Fades are shortened to fit
+    /// when together they exceed it.
+    fn level(&self, sample: i64) -> f32 {
         let length = self.end - self.start;
         let fade_in = self.fade_in.min(length);
         let fade_out = self.fade_out.min(length - fade_in);
@@ -65,6 +59,70 @@ impl Voice {
         level
     }
 }
+
+/// One audio clip, in samples at the mix rate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Voice {
+    /// The clip, or for one inside a nested sequence a number of its own: the
+    /// same clip can sound twice at once when its sequence is nested twice.
+    pub clip: u64,
+    pub asset: u64,
+    /// Timeline samples the clip covers: `start..end`.
+    pub start: i64,
+    pub end: i64,
+    /// Source sample heard at `start`.
+    pub source: i64,
+    /// Clip gain times track gain.
+    pub gain: f32,
+    pub fade_in: i64,
+    pub fade_out: i64,
+    /// The gain and fades of the clips this one is nested in. Their ranges
+    /// may reach past the voice's own.
+    pub within: Vec<Envelope>,
+}
+
+impl Voice {
+    fn envelope(&self) -> Envelope {
+        Envelope {
+            start: self.start,
+            end: self.end,
+            gain: self.gain,
+            fade_in: self.fade_in,
+            fade_out: self.fade_out,
+        }
+    }
+
+    /// Gain at a timeline sample inside the clip, fades included. Fades are
+    /// linear and shortened to fit when together they exceed the clip.
+    pub fn level(&self, sample: i64) -> f32 {
+        self.within
+            .iter()
+            .fold(self.envelope().level(sample), |level, outer| {
+                level * outer.level(sample)
+            })
+    }
+
+    /// Keep only what lies in `from..to`. The fades stay where they were.
+    fn within_range(mut self, from: i64, to: i64) -> Option<Self> {
+        let (start, end) = (self.start.max(from), self.end.min(to));
+        if start >= end {
+            return None;
+        }
+        if (start, end) != (self.start, self.end) {
+            let whole = self.envelope();
+            self.source += start - self.start;
+            (self.start, self.end) = (start, end);
+            (self.gain, self.fade_in, self.fade_out) = (1.0, 0, 0);
+            self.within.push(whole);
+        }
+        Some(self)
+    }
+}
+
+/// Voices of nested clips are numbered from here, clear of clip identities.
+const NESTED_VOICES: u64 = 1 << 63;
+/// Most voices a sequence and everything nested in it may have.
+const MAX_VOICES: usize = 8192;
 
 /// Why an audio clip makes no sound, for the UI to say so.
 pub fn silent_reason(
@@ -89,8 +147,61 @@ pub fn silent_reason(
 }
 
 /// Every audio clip that sounds, as sample ranges. Muted tracks, tracks
-/// outside a solo, disabled clips and retimed clips are left out.
-pub fn voices(sequence: &ShowSequence, sample_rate: u32) -> Vec<Voice> {
+/// outside a solo, disabled clips and retimed clips are left out. A clip that
+/// plays another sequence becomes the voices of that sequence, found among
+/// `others`.
+pub fn voices(sequence: &ShowSequence, others: &[ShowSequence], sample_rate: u32) -> Vec<Voice> {
+    let mut voices = nested_voices(sequence, others, sample_rate, 0);
+    for (index, voice) in voices
+        .iter_mut()
+        .filter(|voice| voice.clip >= NESTED_VOICES)
+        .enumerate()
+    {
+        voice.clip = NESTED_VOICES + index as u64;
+    }
+    voices
+}
+
+fn nested_voices(
+    sequence: &ShowSequence,
+    others: &[ShowSequence],
+    sample_rate: u32,
+    depth: usize,
+) -> Vec<Voice> {
+    let mut result = Vec::new();
+    for (voice, nested) in own_voices(sequence, sample_rate) {
+        let Some(id) = nested else {
+            result.push(voice);
+            continue;
+        };
+        let Some(child) = find_sequence(others, id).filter(|_| depth < MAX_NESTING) else {
+            continue;
+        };
+        // The child's own time starts where its first sample would play.
+        let shift = voice.start - voice.source;
+        for mut inner in nested_voices(child, others, sample_rate, depth + 1) {
+            inner.start += shift;
+            inner.end += shift;
+            for outer in &mut inner.within {
+                outer.start += shift;
+                outer.end += shift;
+            }
+            if let Some(mut inner) = inner.within_range(voice.start, voice.end) {
+                inner.clip = NESTED_VOICES;
+                inner.within.push(voice.envelope());
+                result.push(inner);
+            }
+        }
+        if result.len() > MAX_VOICES {
+            result.truncate(MAX_VOICES);
+            break;
+        }
+    }
+    result
+}
+
+/// The sequence's own audio clips, each with the sequence it plays, if any.
+fn own_voices(sequence: &ShowSequence, sample_rate: u32) -> Vec<(Voice, Option<u64>)> {
     let rate = sequence.rate();
     let at = |frame: u64| frame_to_sample(rate, frame, sample_rate);
     sequence
@@ -109,6 +220,7 @@ pub fn voices(sequence: &ShowSequence, sample_rate: u32) -> Vec<Voice> {
                 gain: gain(clip.gain_cb) * gain(track.gain_cb),
                 fade_in: at(fade_in),
                 fade_out: at(fade_out),
+                within: Vec::new(),
             };
             // A transition is a cross-fade: each clip plays on past the cut,
             // into source beyond its own range. A dip stays within the clip.
@@ -126,7 +238,7 @@ pub fn voices(sequence: &ShowSequence, sample_rate: u32) -> Vec<Voice> {
                 }
                 voice.fade_out = voice.end - at(out.start);
             }
-            Some(voice)
+            Some((voice, clip.nested()))
         })
         .collect()
 }
@@ -148,9 +260,14 @@ pub struct SequenceMixer {
 }
 
 impl SequenceMixer {
-    pub fn new(sequence: &ShowSequence, sample_rate: u32, position: i64) -> Self {
+    pub fn new(
+        sequence: &ShowSequence,
+        others: &[ShowSequence],
+        sample_rate: u32,
+        position: i64,
+    ) -> Self {
         Self {
-            voices: voices(sequence, sample_rate),
+            voices: voices(sequence, others, sample_rate),
             position,
             scratch: Vec::new(),
         }
@@ -286,6 +403,7 @@ mod tests {
             track,
             asset,
             legacy_slot: None,
+            kind: Default::default(),
             name: "take".into(),
             start,
             duration,
@@ -305,7 +423,7 @@ mod tests {
     const A1: u8 = AUDIO_TRACK_BASE;
 
     fn render(sequence: &ShowSequence, from: i64, frames: usize) -> (Vec<f32>, Ramp) {
-        let mut mixer = SequenceMixer::new(sequence, 48_000, from);
+        let mut mixer = SequenceMixer::new(sequence, &[], 48_000, from);
         let mut ramp = Ramp { reads: Vec::new() };
         let mut out = vec![0.0; frames * 2];
         mixer.render(&mut out, &mut ramp);
@@ -387,7 +505,7 @@ mod tests {
         let total = frame_to_sample(sequence.rate(), 280, 48_000) as usize;
         let (whole, _) = render(&sequence, 0, total);
         // Odd block sizes, as a device would ask for them.
-        let mut mixer = SequenceMixer::new(&sequence, 48_000, 0);
+        let mut mixer = SequenceMixer::new(&sequence, &[], 48_000, 0);
         let mut ramp = Ramp { reads: Vec::new() };
         let mut pieces = Vec::new();
         for size in [1, 479, 512, 1024, 333].into_iter().cycle() {
@@ -454,7 +572,7 @@ mod tests {
         };
         sequence.clips[0].fade_in = 15;
         sequence.clips[0].fade_out = 15;
-        let voice = &voices(&sequence, 48_000)[0];
+        let voice = &voices(&sequence, &[], 48_000)[0];
         assert_eq!((voice.fade_in, voice.fade_out), (24_000, 24_000));
         assert_eq!(voice.level(0), 0.0);
         assert_eq!(voice.level(12_000), 0.5);
@@ -463,7 +581,7 @@ mod tests {
         assert!(voice.level(47_999) > 0.0 && voice.level(47_999) < 0.001);
         // Fades longer than the clip are shortened, not inverted.
         sequence.clips[0].fade_in = 100;
-        let voice = &voices(&sequence, 48_000)[0];
+        let voice = &voices(&sequence, &[], 48_000)[0];
         assert_eq!(voice.level(24_000), 0.5);
         assert!(voice.level(47_999) > 0.99);
     }
@@ -480,7 +598,7 @@ mod tests {
         sequence
             .set_transition(2, TransitionKind::Dissolve, 10, &known)
             .unwrap();
-        let heard = voices(&sequence, 48_000);
+        let heard = voices(&sequence, &[], 48_000);
         assert_eq!((heard[0].start, heard[0].end), (0, 56_000));
         assert_eq!((heard[1].start, heard[1].end), (40_000, 96_000));
         // Both keep reading their source where they would have been.
@@ -496,7 +614,7 @@ mod tests {
         sequence
             .set_transition(2, TransitionKind::Dip, 10, &known)
             .unwrap();
-        let heard = voices(&sequence, 48_000);
+        let heard = voices(&sequence, &[], 48_000);
         assert_eq!((heard[0].end, heard[1].start), (48_000, 48_000));
         assert_eq!((heard[0].level(44_000), heard[1].level(52_000)), (0.5, 0.5));
         assert_eq!(heard[1].level(48_000), 0.0);
@@ -525,5 +643,56 @@ mod tests {
             u32::from_le_bytes(header[28..32].try_into().unwrap()),
             192_000
         );
+    }
+
+    #[test]
+    fn a_nested_sequence_sounds_like_the_same_clips_laid_out_in_place() {
+        // The child runs at 24 fps, the parent at 30: time, not frames, agrees.
+        let mut quiet = clip(1, A1, 7, 24, 48, 12);
+        quiet.gain_cb = -60;
+        quiet.fade_in = 24;
+        let child = ShowSequence {
+            id: 5,
+            fps: 24,
+            clips: vec![quiet],
+            ..Default::default()
+        };
+        // From half a second into the child, two seconds long.
+        let mut nest = clip(9, A1, 0, 30, 60, 15);
+        nest.kind = crate::sequence::ClipKind::Sequence(5);
+        nest.gain_cb = -60;
+        nest.fade_out = 30;
+        let parent = ShowSequence {
+            clips: vec![nest],
+            ..Default::default()
+        };
+        let others = [child];
+        let heard = voices(&parent, &others, 48_000);
+        assert_eq!(heard.len(), 1);
+        let voice = &heard[0];
+        // Child second 1 is parent second 1 + (1 - 0.5).
+        assert_eq!((voice.start, voice.end), (72_000, 144_000));
+        assert_eq!((voice.asset, voice.source), (7, 24_000));
+        let half = gain(-60);
+        // Half way through the child's one-second fade in.
+        assert!((voice.level(96_000) - half * half * 0.5).abs() < 1e-4);
+        // Half way through the parent clip's one-second fade out.
+        assert!((voice.level(120_000) - half * half * 0.5).abs() < 1e-4);
+        // The parent clip cuts what lies outside it, without moving a fade.
+        let mut late = parent.clone();
+        late.clips[0].source_in = 45;
+        let heard = voices(&late, &others, 48_000);
+        assert_eq!((heard[0].start, heard[0].source), (48_000, 48_000));
+        assert!((heard[0].level(48_000) - half * half * 0.5).abs() < 1e-4);
+        // Nested twice at once, each has a reader of its own.
+        let mut twice = parent.clone();
+        let mut second = twice.clips[0].clone();
+        (second.id, second.track) = (10, A1 + 1);
+        twice.clips.push(second);
+        let heard = voices(&twice, &others, 48_000);
+        assert_eq!(heard.len(), 2);
+        assert_ne!(heard[0].clip, heard[1].clip);
+        // A sequence that is gone is silent.
+        assert!(voices(&parent, &[], 48_000).is_empty());
     }
 }

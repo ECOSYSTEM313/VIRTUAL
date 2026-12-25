@@ -121,6 +121,109 @@ impl SequenceRate {
     }
 }
 
+/// What a clip puts on its track.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipKind {
+    /// The media-pool asset named by `asset`.
+    #[default]
+    Media,
+    /// No picture of its own: its look treats everything beneath it.
+    Adjustment,
+    /// Another sequence of the project, by its identity.
+    Sequence(u64),
+}
+
+impl ClipKind {
+    pub fn is_media(&self) -> bool {
+        *self == Self::Media
+    }
+}
+
+/// How many sequences may be nested inside one another.
+pub const MAX_NESTING: usize = 4;
+
+/// The sequence with an identity, among the project's.
+pub fn find_sequence(sequences: &[ShowSequence], id: u64) -> Option<&ShowSequence> {
+    sequences
+        .iter()
+        .find(|sequence| sequence.id == id && id != 0)
+}
+
+/// Every sequence nested in this one, directly or further down, once each.
+pub fn sequences_inside<'a>(
+    sequence: &ShowSequence,
+    others: &'a [ShowSequence],
+) -> Vec<&'a ShowSequence> {
+    let mut found: Vec<&ShowSequence> = Vec::new();
+    let mut next = 0;
+    let mut open = Some(sequence);
+    while let Some(sequence) = open {
+        for id in sequence.clips.iter().filter_map(SequenceClip::nested) {
+            if found.iter().all(|known| known.id != id) {
+                found.extend(find_sequence(others, id));
+            }
+        }
+        open = found.get(next).copied();
+        next += 1;
+    }
+    found
+}
+
+/// Give every sequence an identity of its own. Shows saved before sequences
+/// could be nested have none.
+pub fn identify_sequences<'a>(sequences: impl Iterator<Item = &'a mut ShowSequence>) {
+    let mut sequences: Vec<_> = sequences.collect();
+    let mut used = std::collections::HashSet::new();
+    let mut nameless = Vec::new();
+    for (index, sequence) in sequences.iter().enumerate() {
+        if sequence.id == 0 || !used.insert(sequence.id) {
+            nameless.push(index);
+        }
+    }
+    let mut next = 1;
+    for index in nameless {
+        while !used.insert(next) {
+            next += 1;
+        }
+        sequences[index].id = next;
+    }
+}
+
+/// Why the sequences nested in `sequence` cannot be played: one is gone, one
+/// contains itself, or they are nested too deeply.
+pub fn nesting_problem(
+    sequence: &ShowSequence,
+    others: &[ShowSequence],
+) -> Result<(), &'static str> {
+    fn walk<'a>(
+        sequence: &'a ShowSequence,
+        others: &'a [ShowSequence],
+        above: &mut Vec<u64>,
+    ) -> Result<(), &'static str> {
+        above.push(sequence.id);
+        let mut seen = Vec::new();
+        for id in sequence.clips.iter().filter_map(SequenceClip::nested) {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            if above.contains(&id) {
+                return Err("A sequence cannot contain itself");
+            }
+            if above.len() > MAX_NESTING {
+                return Err("Sequences are nested too deeply");
+            }
+            let child =
+                find_sequence(others, id).ok_or("A nested sequence is no longer in the project")?;
+            walk(child, others, above)?;
+        }
+        above.pop();
+        Ok(())
+    }
+    walk(sequence, others, &mut Vec::new())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SequenceClip {
     pub id: u64,
@@ -128,6 +231,9 @@ pub struct SequenceClip {
     /// Media-pool asset this clip plays. Any track can play any asset.
     #[serde(default)]
     pub asset: u64,
+    /// What the clip is, when it is not media from the pool.
+    #[serde(default, skip_serializing_if = "ClipKind::is_media")]
+    pub kind: ClipKind,
     /// Projects before the media pool named a slot on the track's deck. Read
     /// so the loader can migrate it to an asset; never written.
     #[serde(default, rename = "slot", skip_serializing)]
@@ -173,6 +279,10 @@ pub struct SequenceClip {
 pub const MIN_GAIN_CB: i16 = -600;
 pub const MAX_GAIN_CB: i16 = 240;
 
+fn unidentified(id: &u64) -> bool {
+    *id == 0
+}
+
 fn normal_speed() -> i32 {
     100
 }
@@ -187,6 +297,19 @@ fn enabled_by_default() -> bool {
 impl SequenceClip {
     pub fn end(&self) -> u64 {
         self.start.saturating_add(self.duration)
+    }
+
+    /// Whether the clip treats what is beneath it instead of showing a picture.
+    pub fn is_adjustment(&self) -> bool {
+        self.kind == ClipKind::Adjustment
+    }
+
+    /// The sequence the clip plays, when it plays one.
+    pub fn nested(&self) -> Option<u64> {
+        match self.kind {
+            ClipKind::Sequence(id) => Some(id),
+            _ => None,
+        }
     }
 
     pub fn reversed(&self) -> bool {
@@ -252,6 +375,9 @@ impl SequenceClip {
         } else {
             first
         };
+        if self.is_adjustment() {
+            self.source_in = 0;
+        }
         // Keyframes count from the start, which a head edit moves.
         if edge == Edge::Head {
             self.look.shift(-delta);
@@ -318,6 +444,10 @@ pub const MARKER_COLORS: [&str; 8] = [
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShowSequence {
+    /// The sequence's identity in its project, which clips that play it
+    /// refer to. Zero until the project gives it one.
+    #[serde(default, skip_serializing_if = "unidentified")]
+    pub id: u64,
     pub name: String,
     /// Timecode base: 24, 25, 30, 50 or 60 frames per timecode second.
     pub fps: u32,
@@ -361,6 +491,7 @@ pub fn default_audio_tracks() -> Vec<SequenceTrack> {
 impl Default for ShowSequence {
     fn default() -> Self {
         Self {
+            id: 0,
             name: "Main show".into(),
             fps: 30,
             fps_denominator: 1,
@@ -539,7 +670,13 @@ impl ShowSequence {
         for (i, clip) in self.clips.iter().enumerate() {
             if clip.id == 0
                 || self.track(clip.track).is_none()
-                || clip.asset == 0
+                || !match clip.kind {
+                    ClipKind::Media => clip.asset != 0,
+                    ClipKind::Adjustment => {
+                        clip.asset == 0 && clip.speed == 100 && !is_audio(clip.track)
+                    }
+                    ClipKind::Sequence(id) => clip.asset == 0 && clip.speed == 100 && id != 0,
+                }
                 || clip.name.len() > 128
                 || clip.duration == 0
                 || clip.end() > limit
@@ -672,6 +809,10 @@ impl ShowSequence {
     /// Timeline frames the head and the tail could grow before running out
     /// of source. A reversed clip's head grows into later source.
     pub(crate) fn room(clip: &SequenceClip, source_len: SourceLen) -> (i64, i64) {
+        if clip.is_adjustment() {
+            // There is no source to run out of.
+            return (i64::MAX / 4, i64::MAX / 4);
+        }
         let before = clip.unscale(clip.source_in) as i64;
         let after = Self::source_after(clip, source_len);
         let after = if after >= i64::MAX / 8 {
@@ -805,6 +946,9 @@ impl ShowSequence {
             return 0;
         };
         let clip = &mut self.clips[index];
+        if clip.is_adjustment() {
+            return 0;
+        }
         let delta = delta.clamp(
             -(clip.source_in as i64),
             Self::source_after(clip, source_len),
@@ -820,7 +964,11 @@ impl ShowSequence {
         let Some(index) = self.editable(id) else {
             return false;
         };
-        if !(MIN_SPEED..=MAX_SPEED).contains(&speed.abs()) || self.clips[index].speed == speed {
+        // Only media can be retimed: a nested sequence plays at its own speed.
+        if !(MIN_SPEED..=MAX_SPEED).contains(&speed.abs())
+            || self.clips[index].speed == speed
+            || !self.clips[index].kind.is_media()
+        {
             return false;
         }
         let clip = &self.clips[index];
@@ -1443,6 +1591,7 @@ mod tests {
             track: 0,
             asset: 1,
             legacy_slot: None,
+            kind: Default::default(),
             name: "clip".into(),
             start,
             duration,
@@ -2108,5 +2257,75 @@ mod tests {
         assert!(s.validate().is_err());
         s.mark_in = Some(10);
         assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn adjustment_clips_trim_freely_and_never_mix() {
+        let mut layer = on(1, 1, 30, 30);
+        (layer.asset, layer.kind, layer.source_in) = (0, ClipKind::Adjustment, 0);
+        let mut s = seq(vec![layer]);
+        assert_eq!(s.validate(), Ok(()));
+        let none: SourceLen = &|_| Some(0);
+        assert_eq!(s.trim_edge(1, Edge::Head, -20, none), -20);
+        assert_eq!(s.trim_edge(1, Edge::Tail, 50, none), 50);
+        assert_eq!((s.clips[0].start, s.clips[0].end()), (10, 110));
+        assert_eq!(s.clips[0].source_in, 0);
+        assert_eq!(s.trim_edge(1, Edge::Head, 5, none), 5);
+        assert_eq!(s.clips[0].source_in, 0);
+        assert_eq!(s.slip(1, 5, none), 0);
+        assert!(!s.set_speed(1, 200));
+        // Two in a row can dip but not dissolve.
+        assert!(s.split(1, 60));
+        use crate::sequence_look::TransitionKind;
+        let second = s.clips[1].id;
+        assert!(
+            s.set_transition(second, TransitionKind::Dissolve, 10, none)
+                .is_err()
+        );
+        assert!(
+            s.set_transition(second, TransitionKind::Dip, 10, none)
+                .is_ok()
+        );
+        // Adjustments treat pictures, so they stay off audio tracks.
+        s.clips[0].track = AUDIO_TRACK_BASE;
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn nesting_refuses_loops_strangers_and_depth() {
+        let nest = |id: u64, inside: Option<u64>| {
+            let mut s = seq(Vec::new());
+            s.id = id;
+            if let Some(inside) = inside {
+                let mut inner = clip(1, 0, 10);
+                (inner.asset, inner.kind) = (0, ClipKind::Sequence(inside));
+                s.clips.push(inner);
+            }
+            s
+        };
+        let others = [
+            nest(2, Some(3)),
+            nest(3, None),
+            nest(4, Some(1)),
+            nest(5, Some(5)),
+        ];
+        assert_eq!(nesting_problem(&nest(1, Some(2)), &others), Ok(()));
+        for wrong in [4, 5, 9, 1] {
+            assert!(
+                nesting_problem(&nest(1, Some(wrong)), &others).is_err(),
+                "{wrong}"
+            );
+        }
+        let chain: Vec<_> = (2..=9)
+            .map(|id| nest(id, (id < 9).then_some(id + 1)))
+            .collect();
+        assert!(nesting_problem(&nest(1, Some(2)), &chain).is_err());
+        assert!(nesting_problem(&nest(1, Some(6)), &chain).is_ok());
+        // Shows from before identities get one each; good ones are kept.
+        let mut old = [nest(0, None), nest(1, None), nest(0, None), nest(1, None)];
+        identify_sequences(old.iter_mut());
+        let ids: std::collections::BTreeSet<u64> = old.iter().map(|s| s.id).collect();
+        assert_eq!((old[1].id, ids.len()), (1, 4));
+        assert!(!ids.contains(&0));
     }
 }

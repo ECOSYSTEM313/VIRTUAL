@@ -19,6 +19,7 @@ pub(super) fn draw_program(
             let [width, height] = state.composition_extent;
             ui.small(format!("{width} × {height}"))
                 .on_hover_text("Composition before output mapping and calibration overlays");
+            super::scopes::toggle(ui, &mut state.scopes);
         });
     });
     let aspect = state.composition_extent[0] as f32 / state.composition_extent[1].max(1) as f32;

@@ -60,6 +60,8 @@ pub(crate) fn place(
         params.levels[crossing.deck] = side.level;
         params.transforms[crossing.deck] = side.transform;
         params.effects[crossing.deck] = side.effects;
+        // Both sides are pictures, whatever the deck is set to outside.
+        params.adjustments[crossing.deck] = false;
         pictures[crossing.deck] = side.picture.min(PICTURES - 1);
     }
 }

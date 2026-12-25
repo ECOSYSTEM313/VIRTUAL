@@ -153,6 +153,7 @@ pub fn snapshot(
                     },
                     solo: ui.solo[deck.index()],
                     bypassed: ui.bypassed[deck.index()],
+                    adjustment: ui.adjustments[deck.index()],
                     transport: TransportProject {
                         playing: transport.playing,
                         frozen: transport.frozen,
@@ -579,6 +580,7 @@ fn master_effects_to_project(effects: &MasterEffectChain) -> MasterEffectsProjec
                         value: parameter.value,
                     })
                     .collect(),
+                files: slot.files.clone(),
             })
             .collect(),
     }
@@ -607,6 +609,7 @@ fn master_effects_from_project(effects: &MasterEffectsProject) -> MasterEffectCh
                     value: parameter.value,
                 })
                 .collect(),
+            files: source.files.clone(),
         };
     }
     result.sanitized()
@@ -741,6 +744,7 @@ fn deck_mix_from_project(project: &DeckMixProject) -> DeckMix {
         },
         solo: project.solo,
         bypassed: project.bypassed,
+        adjustment: project.adjustment,
         transform: transform_from_project(project.transform),
         blend_mode: blend_mode_from_project(project.blend_mode),
         effects: effect_from_project(&project.effects),
@@ -758,6 +762,7 @@ fn deck_mix_to_project(mix: &DeckMix) -> DeckMixProject {
         },
         solo: mix.solo,
         bypassed: mix.bypassed,
+        adjustment: mix.adjustment,
         transform: transform_to_project(mix.transform),
         blend_mode: blend_mode_to_project(mix.blend_mode),
         effects: effect_to_project(mix.effects),
@@ -833,6 +838,8 @@ fn deck_package_to_project(package: &DeckPackageSlot) -> DeckPackageProject {
                 parameter_key: route.parameter_key,
                 amount: route.amount,
             }),
+        files: package.files.clone(),
+        patch: package.patch.as_deref().cloned(),
     }
 }
 
@@ -855,6 +862,8 @@ fn deck_package_from_project(package: &DeckPackageProject) -> DeckPackageSlot {
             parameter_key: route.parameter_key,
             amount: route.amount,
         }),
+        files: package.files.clone(),
+        patch: package.patch.clone().map(std::sync::Arc::new),
     };
     slot.sanitize();
     slot

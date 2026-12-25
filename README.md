@@ -212,6 +212,13 @@ The current source tree includes:
 - Cancellable camera reads with cooperative open/read deadlines, plus bounded
   camera-to-clip recording that preserves capture timing across dropped frames.
   Raw RGBA recording storage estimates are visible beside the record controls.
+- Keying Studio (chroma, exact color, brightness and clean-plate keys, spill
+  removal, light wrap) and Color Studio (color wheels and `.cube` lookup
+  tables), with waveform, parade, vectorscope and histogram scopes.
+- A node editor that wires effects, masks, blends and the layers beneath into
+  one treatment of a deck.
+- Adjustment layers on decks and on the timeline, and nested sequences with
+  sound.
 - Camera-aware deck controls and project persistence; saved live inputs
   reconnect when a project is restored.
 - A typed, device-neutral audiovisual `ProjectGraph` with versioned contracts,
@@ -270,9 +277,13 @@ destinations and per-deck GPU pass timing. Show-machine certification remains. S
 N-pass graphs, optional HDR intermediates, compute effects and offline
 ISF/ShaderToy conversion follow as separately budgeted phases.
 
+Deck stages work in 16-bit float. A deck can also run a patch of up to 32 nodes,
+built in the **Nodes** workspace and compiled by the typed graph runtime.
+
 See [docs/SHADER_SYSTEM.md](docs/SHADER_SYSTEM.md) for the contracts,
 acceptance gates and decisions from the shader review. Arbitrary package-owned
-resources, temporal deck effects and multi-pass deck packages have not landed.
+resources, temporal deck effects and multi-pass deck packages have not landed;
+several one-pass effects can be chained in a node patch.
 
 ## Quick start
 

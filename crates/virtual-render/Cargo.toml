@@ -14,8 +14,10 @@ virtual-graph.workspace = true
 
 anyhow.workspace = true
 bytemuck.workspace = true
+half.workspace = true
 log.workspace = true
 naga.workspace = true
+png.workspace = true
 pollster.workspace = true
 serde.workspace = true
 serde_json.workspace = true

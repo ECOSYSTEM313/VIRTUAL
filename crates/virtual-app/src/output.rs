@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use virtual_render::{
-    MasterEffectProcessor, PresentSurface, ProgramPresenter, ProgramTarget, SurfaceAcquireStatus,
+    MasterEffectProcessor, PresentSurface, ProgramPresenter, ProgramTap, ProgramTarget,
+    SurfaceAcquireStatus,
 };
 use winit::dpi::PhysicalPosition;
 use winit::monitor::MonitorHandle;
@@ -200,7 +201,7 @@ impl State {
             self.compositor
                 .set_output_extent(&self.gpu.device, self.ui.composition_extent);
             self.master_effect_processor =
-                MasterEffectProcessor::new(&self.gpu.device, &self.program);
+                MasterEffectProcessor::new(&self.gpu.device, &self.gpu.queue, &self.program);
             let manifest_paths = self.effect_manifest_paths();
             self.master_effect_processor
                 .watch_effect_manifests(manifest_paths);
@@ -216,6 +217,30 @@ impl State {
         self.output.window.set_visible(self.ui.output_enabled);
         self.apply_output_monitor();
         true
+    }
+
+    /// Measures the finished program for the scopes, a few times a second.
+    pub(crate) fn sync_scopes(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.ui.scopes.open {
+            self.program_tap = None;
+            return;
+        }
+        let tap = self
+            .program_tap
+            .take()
+            .filter(|tap| tap.fits(&self.program))
+            .unwrap_or_else(|| ProgramTap::new(&self.gpu.device, &self.program));
+        let tap = self.program_tap.insert(tap);
+        tap.poll(&self.gpu.device, |frame| {
+            self.ui.scopes.show_program(crate::ui::scopes::Sample::new(
+                frame.data,
+                frame.extent,
+                frame.stride as usize,
+            ));
+        });
+        if self.clock.frame().is_multiple_of(4) {
+            tap.capture(&self.gpu.queue, encoder);
+        }
     }
 
     pub(crate) fn apply_output_monitor(&mut self) {

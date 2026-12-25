@@ -405,12 +405,23 @@ impl State {
     /// Starts the search for a deck's screen color and uses the answer, which
     /// comes a frame or two later. It draws on its own, so it has to run
     /// before the frame that draws the mix is recorded.
-    pub(crate) fn sync_screen_color(&mut self) {
-        if let Some((deck, color)) = self.screen_color_finder.poll(&self.gpu.device) {
-            self.ui.screen_color_notes[deck] =
-                crate::ui::keying::use_screen_color(&mut self.ui.deck_packages[deck], color);
+    pub(crate) fn sync_screen_color(&mut self, now: std::time::Instant) {
+        if let Some((deck, color)) = self.screen_color_finder.poll(&self.gpu.device)
+            && let Some(place) = self.screen_color_place.take()
+            // The operator may have moved on before the answer came.
+            && self.ui.effect_at(place) == Some(crate::ui::keying::PACKAGE)
+        {
+            self.ui.keying_notes[deck] = self.change_structure(now, |ui| {
+                ui.effect_values(place)
+                    .map(|mut values| crate::ui::keying::use_screen_color(&mut values, color))
+                    .unwrap_or_default()
+            });
         }
-        if let Some(deck) = self.screen_color_wanted.take() {
+        if self.screen_color_place.is_none()
+            && let Some(place) = self.screen_color_wanted.take()
+            && let Some(deck) = place.deck()
+        {
+            self.screen_color_place = Some(place);
             self.screen_color_finder.look(
                 &self.gpu.device,
                 &self.gpu.queue,
@@ -438,6 +449,7 @@ impl State {
         self.ui.effect_registry_errors = registry.errors.len();
         (self.ui.effect_packages, self.ui.deck_effect_packages) =
             partition_effect_packages(registry.effects);
+        self.ui.patch_schemas.forget();
         self.watch_effect_manifest();
     }
 }

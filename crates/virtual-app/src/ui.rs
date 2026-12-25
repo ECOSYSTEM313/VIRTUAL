@@ -13,6 +13,7 @@ pub(crate) mod cues;
 mod deck;
 mod diagnostics;
 pub(crate) mod drop_targets;
+mod effect_body;
 pub(crate) mod generator;
 mod inspector;
 pub(crate) mod keying;
@@ -20,8 +21,10 @@ mod master_fx;
 mod midi;
 mod midi_manager;
 mod monitors;
+pub(crate) mod nodes;
 pub(crate) mod preflight;
 mod program;
+pub(crate) mod scopes;
 pub(crate) mod session;
 mod setup;
 #[cfg(test)]
@@ -71,6 +74,8 @@ pub(crate) enum Workspace {
     Performance,
     Session,
     Cues,
+    /// The patch of nodes a deck runs as its effect.
+    Nodes,
     Audio,
     Setup,
 }
@@ -129,7 +134,15 @@ pub struct UiState {
     pub deck_packages: [DeckPackageSlot; 4],
     pub deck_effect_reload_status: String,
     /// What became of each deck's last search for a screen color.
-    pub screen_color_notes: [String; 4],
+    pub keying_notes: [String; 4],
+    /// How the files of running effects are doing, and why a deck does not run
+    /// its patch as wired.
+    pub(crate) effect_files: crate::effect_places::FileStates,
+    pub(crate) patch_problems: [Option<String>; 4],
+    /// Patches that another effect took the place of, for this session.
+    pub(crate) shelved_patches: [Option<DeckPackageSlot>; 4],
+    pub(crate) nodes: nodes::NodeEditor,
+    pub(crate) scopes: scopes::Scopes,
     pub effect_registry_status: String,
     pub effect_registry_errors: usize,
     pub effect_reload_failed: bool,
@@ -140,6 +153,9 @@ pub struct UiState {
     pub blend_modes: [LayerBlendMode; 4],
     pub solo: [bool; 4],
     pub bypassed: [bool; 4],
+    /// Decks that treat what is beneath them instead of showing a source.
+    pub adjustments: [bool; 4],
+    pub(crate) patch_schemas: crate::patches::PatchSchemas,
     /// Deck indices from bottom to top within each crossfade bus.
     pub layer_order: [u8; 4],
     /// Deck composited over the crossfaded mix, ignoring the crossfader.
@@ -260,7 +276,12 @@ impl Default for UiState {
             deck_effect_packages: Vec::new(),
             deck_packages: std::array::from_fn(|_| DeckPackageSlot::default()),
             deck_effect_reload_status: "Deck effect runtime idle".to_owned(),
-            screen_color_notes: Default::default(),
+            keying_notes: Default::default(),
+            effect_files: Vec::new(),
+            patch_problems: Default::default(),
+            shelved_patches: Default::default(),
+            nodes: nodes::NodeEditor::default(),
+            scopes: scopes::Scopes::default(),
             effect_registry_status: "Effect registry not scanned".to_owned(),
             effect_registry_errors: 0,
             effect_reload_failed: false,
@@ -271,6 +292,8 @@ impl Default for UiState {
             blend_modes: [LayerBlendMode::Normal; 4],
             solo: [false; 4],
             bypassed: [false; 4],
+            adjustments: [false; 4],
+            patch_schemas: Default::default(),
             layer_order: virtual_render::DEFAULT_LAYER_ORDER,
             pinned_deck: None,
             pending_buttons: Default::default(),
@@ -492,7 +515,19 @@ pub enum UiAction {
     BrowseRelink(ClipAddress),
     Eject(DeckId),
     /// Key out the color along the edges of a deck's picture.
-    FindScreenColor(DeckId),
+    FindScreenColor(crate::effect_places::EffectPlace),
+    /// Keep a still of the deck as it is now and key against it.
+    TakeCleanPlate(crate::effect_places::EffectPlace),
+    ChooseEffectFile(
+        crate::effect_places::EffectPlace,
+        virtual_render::EffectFileKind,
+    ),
+    /// Open a deck's patch in the Nodes workspace.
+    EditNodes(DeckId),
+    ClearEffectFile(
+        crate::effect_places::EffectPlace,
+        virtual_render::EffectFileKind,
+    ),
     ConnectGenerator {
         deck: DeckId,
         settings: virtual_generate::GeneratorSettings,
@@ -1012,6 +1047,9 @@ pub fn draw(
     // The timeline has its own monitors; everywhere else the live mix stays in
     // view and in reach.
     let workspace = state.workspace;
+    if workspace != Workspace::Nodes {
+        state.nodes.preview = None;
+    }
     if workspace != Workspace::Session {
         let width = (root_ui.available_width() * 0.25).clamp(250.0, 400.0);
         egui::Panel::right("program")
@@ -1056,6 +1094,13 @@ pub fn draw(
                 }
                 Workspace::Cues => {
                     cues::draw_workspace(ui, state, mixer, clips, palette, &midi_map, &mut actions);
+                }
+                Workspace::Nodes => {
+                    let deck = mixer.selected();
+                    let chosen = nodes::draw_workspace(ui, state, deck, palette, &mut actions);
+                    if chosen != deck {
+                        mixer.select(chosen);
+                    }
                 }
                 Workspace::Audio | Workspace::Setup => {
                     egui::ScrollArea::vertical()
@@ -1106,6 +1151,7 @@ pub fn draw(
     if !state.show_mode {
         state.theme.editor_ui(ctx);
     }
+    scopes::draw_window(ctx, state, palette);
     preflight::draw_window(ctx, state, clips, &metrics, palette, &mut actions);
     draw_midi_manager(ctx, state, &mut metrics.midi, &palette, &mut actions);
     let generator_map = buttons::current_map().expect("buttons::begin_frame runs first");

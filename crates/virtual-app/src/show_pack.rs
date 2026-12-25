@@ -63,8 +63,12 @@ fn used_effects(ui: &UiState, bundled: &std::path::Path) -> (Vec<(String, PathBu
             .iter()
             .flat_map(|snapshot| &snapshot.mix.master.effects.slots),
     );
+    let patched = decks.clone().filter_map(|slot| slot.patch.as_ref());
+    let nodes = patched.flat_map(|patch| &patch.graph.nodes);
     let used: BTreeSet<&str> = decks
         .map(|slot| slot.package_id.as_str())
+        .filter(|id| *id != virtual_render::PATCH_PACKAGE)
+        .chain(nodes.filter_map(|node| node.kind.strip_prefix(virtual_graph::PATCH_EFFECT_PREFIX)))
         .chain(masters.map(|slot| slot.package_id.as_str()))
         .filter(|id| !id.is_empty())
         .collect();

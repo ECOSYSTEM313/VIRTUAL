@@ -21,6 +21,8 @@ pub(crate) struct DeckMix {
     pub bus: CrossfadeBus,
     pub solo: bool,
     pub bypassed: bool,
+    /// Treats what is beneath the deck instead of showing its source.
+    pub adjustment: bool,
     pub transform: DeckTransform,
     pub blend_mode: LayerBlendMode,
     pub effects: DeckEffects,
@@ -67,6 +69,7 @@ impl DeckMix {
             bus: mixer.deck(deck).bus,
             solo: ui.solo[index],
             bypassed: bypass(ui)[index],
+            adjustment: ui.adjustments[index],
             transform: ui.transforms[index],
             blend_mode: ui.blend_modes[index],
             effects: ui.effects[index],
@@ -84,6 +87,7 @@ impl DeckMix {
             Some(saved) => saved[index] = self.bypassed,
             None => ui.bypassed[index] = self.bypassed,
         }
+        ui.adjustments[index] = self.adjustment;
         ui.transforms[index] = self.transform;
         ui.blend_modes[index] = self.blend_mode;
         ui.effects[index] = self.effects;
@@ -242,6 +246,7 @@ impl Mix {
                 deck.bus = stored.bus;
                 deck.solo = stored.solo;
                 deck.bypassed = stored.bypassed;
+                deck.adjustment = stored.adjustment;
                 deck.blend_mode = stored.blend_mode;
             }
             if scope.motion {
@@ -284,6 +289,7 @@ impl Mix {
                 (from.bus != to.bus, "bus"),
                 (from.solo != to.solo, "solo"),
                 (from.bypassed != to.bypassed, "mute"),
+                (from.adjustment != to.adjustment, "adjustment layer"),
                 (from.blend_mode != to.blend_mode, "blend"),
                 (from.transform != to.transform, "motion"),
                 (
@@ -392,6 +398,7 @@ impl Fade {
                 bus: to.bus,
                 solo: to.solo,
                 bypassed: to.bypassed,
+                adjustment: to.adjustment,
                 blend_mode: to.blend_mode,
                 package: from.package.clone(),
                 ..now.clone()
@@ -429,7 +436,9 @@ impl Fade {
                 until.package = now.package.clone();
                 until.package.mix = 0.0;
                 from.package = now.package.clone();
-            } else if now.package.package_id == to.package.package_id {
+            } else if now.package.package_id == to.package.package_id
+                && now.package.patch == to.package.patch
+            {
                 from.package.mix = if now.package.bypassed {
                     0.0
                 } else {

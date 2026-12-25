@@ -217,6 +217,7 @@ impl Fixture {
                 track,
                 asset: index as u64 + 1,
                 legacy_slot: None,
+                kind: Default::default(),
                 name: (*name).to_owned(),
                 start,
                 duration: 80,
@@ -521,9 +522,20 @@ impl Fixture {
 
 const SIZES: [[f32; 2]; 3] = [[1024.0, 640.0], [1280.0, 720.0], [1728.0, 1080.0]];
 
+/// Puts an effect on deck A. An empty show has none installed.
+fn run_effect(state: &mut UiState, id: &str) {
+    let mut packages = state.deck_effect_packages.iter();
+    let package = packages.find(|package| package.id == id);
+    state.deck_packages[0] = DeckPackageSlot {
+        package_id: id.to_owned(),
+        parameters: package.map_or_else(Vec::new, deck::default_parameters),
+        ..DeckPackageSlot::default()
+    };
+}
+
 /// Every screen worth looking at, as a name and the change that opens it.
 #[allow(clippy::type_complexity)]
-const SCREENS: [(&str, fn(&mut UiState)); 15] = [
+const SCREENS: [(&str, fn(&mut UiState)); 21] = [
     ("performance", |_| {}),
     ("clip", |state| state.inspector = InspectorTab::Clip),
     ("effects", |state| {
@@ -531,27 +543,51 @@ const SCREENS: [(&str, fn(&mut UiState)); 15] = [
     }),
     ("keying", |state| {
         state.inspector = InspectorTab::Deck(deck::Section::Effects);
-        let packages = &state.deck_effect_packages;
-        let package = packages
-            .iter()
-            .find(|package| package.id == keying::PACKAGE);
-        // An empty show has no packages loaded.
-        let schema = package.map_or(&[][..], |package| &package.parameters);
-        let value = |parameter: &virtual_render::EffectParameterSchema| EffectParameterValue {
-            id: parameter.id.clone(),
-            value: if parameter.id == "view" {
-                1.0
-            } else {
-                parameter.default
-            },
-        };
-        state.deck_packages[0] = DeckPackageSlot {
-            package_id: keying::PACKAGE.to_owned(),
-            parameters: schema.iter().map(value).collect(),
-            ..DeckPackageSlot::default()
-        };
-        state.screen_color_notes[0] = keying::use_screen_color(&mut state.deck_packages[0], None);
+        run_effect(state, keying::PACKAGE);
+        let place = crate::effect_places::EffectPlace::Deck(DeckId::A);
+        let mut values = state.effect_values(place).unwrap();
+        values.set("view", 1.0);
+        values.set("method", keying::CLEAN_PLATE);
+        state.keying_notes[0] = keying::use_screen_color(&mut values, None);
     }),
+    ("grading", |state| {
+        state.inspector = InspectorTab::Deck(deck::Section::Effects);
+        run_effect(state, "color-studio");
+        let place = crate::effect_places::EffectPlace::Deck(DeckId::A);
+        let mut values = state.effect_values(place).unwrap();
+        for (id, value) in [("lift-blue", 0.2), ("gain-red", 0.6), ("gain-blue", -0.4)] {
+            values.set(id, value);
+        }
+        let lut = PathBuf::from("/show/looks/Night drive.cube");
+        state.set_effect_file(
+            place,
+            virtual_render::EffectFileKind::Lut,
+            Some(lut.clone()),
+        );
+        state.effect_files = vec![(
+            virtual_render::EffectFileKind::Lut,
+            lut,
+            virtual_render::EffectFileStatus::Failed("line 3 is not a color".to_owned()),
+        )];
+    }),
+    ("patched-deck", |state| {
+        state.inspector = InspectorTab::Deck(deck::Section::Effects);
+        nodes::show_example(state);
+    }),
+    ("nodes", |state| {
+        state.workspace = Workspace::Nodes;
+        nodes::show_example(state);
+        state.nodes.preview_texture = state.program_texture;
+    }),
+    ("scopes", |state| {
+        let bars = picture([320, 180], 4);
+        scopes::show_example(state, scopes::ScopeKind::Parade, &bars, [320, 180]);
+    }),
+    ("vectorscope", |state| {
+        let bars = picture([320, 180], 2);
+        scopes::show_example(state, scopes::ScopeKind::Vector, &bars, [320, 180]);
+    }),
+    ("nodes-start", |state| state.workspace = Workspace::Nodes),
     ("modulation", |state| {
         state.inspector = InspectorTab::Deck(deck::Section::Modulation);
     }),
@@ -940,4 +976,123 @@ fn a_running_fade_survives_every_screen_being_drawn() {
         assert!(arrived);
         assert_eq!(mix, target, "{name}");
     }
+}
+
+/// Presses at the first point, goes through the others and lets go at the
+/// last.
+fn drag(fixture: &mut Fixture, ctx: &egui::Context, points: &[egui::Pos2]) {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    fixture.frame(ctx, SIZES[1], vec![egui::Event::PointerMoved(points[0])]);
+    fixture.frame(ctx, SIZES[1], vec![button(points[0], true)]);
+    for point in points {
+        fixture.frame(ctx, SIZES[1], vec![egui::Event::PointerMoved(*point)]);
+    }
+    let end = points[points.len() - 1];
+    fixture.frame(ctx, SIZES[1], vec![button(end, false)]);
+    fixture.frame(ctx, SIZES[1], Vec::new());
+}
+
+#[test]
+fn nodes_are_wired_and_moved_by_hand() {
+    use virtual_graph::{NodeId, PATCH_IN};
+    let ctx = context();
+    let mut fixture = Fixture::show(&ctx);
+    fixture.state.workspace = Workspace::Nodes;
+    nodes::show_example(&mut fixture.state);
+    let patch = |fixture: &Fixture| fixture.state.deck_packages[0].patch.clone().unwrap();
+    fixture.frame(&ctx, SIZES[1], Vec::new());
+    fixture.frame(&ctx, SIZES[1], Vec::new());
+    let at = |node, port| nodes::drawn_at(&ctx, DeckId::A, node, port);
+    let (output, grade) = (NodeId(2), NodeId(3));
+    let before = patch(&fixture);
+    let blend = before.source(output, PATCH_IN).unwrap();
+
+    // Straight from the grade to the output, in place of the blend.
+    let (from, to) = (at(grade, Some("out")), at(output, Some(PATCH_IN)));
+    drag(&mut fixture, &ctx, &[from, from.lerp(to, 0.5), to]);
+    assert_eq!(patch(&fixture).source(output, PATCH_IN), Some(grade));
+
+    // Pulled off its input and let go over nothing.
+    let away = at(output, Some(PATCH_IN));
+    let nothing = away + egui::vec2(-40.0, 150.0);
+    drag(
+        &mut fixture,
+        &ctx,
+        &[away, away.lerp(nothing, 0.5), nothing],
+    );
+    assert_eq!(patch(&fixture).source(output, PATCH_IN), None);
+
+    // A node moves as far as the pointer, scaled to the canvas.
+    let place = patch(&fixture).positions[&grade];
+    let start = at(grade, None);
+    drag(
+        &mut fixture,
+        &ctx,
+        &[
+            start,
+            start + egui::vec2(20.0, 10.0),
+            start + egui::vec2(60.0, 40.0),
+        ],
+    );
+    let moved = patch(&fixture).positions[&grade];
+    assert!(moved[0] > place[0] + 50.0 && moved[1] > place[1] + 30.0);
+
+    // Every gesture is one step back.
+    for _ in 0..3 {
+        fixture.state.node_key(
+            winit::keyboard::KeyCode::KeyZ,
+            winit::keyboard::ModifiersState::SUPER,
+        );
+        fixture.frame(&ctx, SIZES[1], Vec::new());
+    }
+    assert_eq!(patch(&fixture), before);
+    assert_eq!(before.source(output, PATCH_IN), Some(blend));
+}
+
+#[test]
+fn a_color_wheel_turns_its_three_settings() {
+    let ctx = context();
+    let mut fixture = Fixture::show(&ctx);
+    fixture.state.inspector = InspectorTab::Deck(deck::Section::Effects);
+    run_effect(&mut fixture.state, "color-studio");
+    let size = [1728.0, 1400.0];
+    // Panels take a few frames to settle.
+    for _ in 0..4 {
+        fixture.frame(&ctx, size, Vec::new());
+    }
+    let (output, _) = fixture.frame(&ctx, size, Vec::new());
+    // The wheels are the only meshes with this many corners.
+    let wheel = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Mesh(mesh) if mesh.vertices.len() == 50 => Some(mesh.vertices[0].pos),
+            _ => None,
+        })
+        .expect("a color wheel is on screen");
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let to = wheel - egui::vec2(0.0, 30.0);
+    fixture.frame(&ctx, size, vec![egui::Event::PointerMoved(wheel)]);
+    fixture.frame(&ctx, size, vec![button(wheel, true)]);
+    fixture.frame(&ctx, size, vec![egui::Event::PointerMoved(to)]);
+    fixture.frame(&ctx, size, vec![button(to, false)]);
+    let place = crate::effect_places::EffectPlace::Deck(DeckId::A);
+    let values = fixture.state.effect_values(place).unwrap();
+    let [red, green, blue] =
+        ["lift-red", "lift-green", "lift-blue"].map(|id| values.get(id).unwrap());
+    assert!(
+        red > 0.1 && green < 0.0 && blue < 0.0,
+        "{red} {green} {blue}"
+    );
+    assert!((red + green + blue).abs() < 1.0e-4, "no brighter for it");
 }

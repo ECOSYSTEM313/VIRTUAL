@@ -3,7 +3,9 @@
 //! The controls are split into [`Section`]s so the inspector can show one at
 //! a time; every section can also be drawn off screen to deliver MIDI presses.
 
+use super::effect_body::EffectContext;
 use super::*;
+use crate::effect_places::{EffectPlace, EffectValues, FileStates};
 
 /// One page of deck controls.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -28,7 +30,15 @@ pub(super) struct DeckControls<'a> {
     pub(super) mod_sources: [f32; MODULATION_SOURCES],
     pub(super) package: &'a mut DeckPackageSlot,
     pub(super) packages: &'a [EffectDescriptor],
-    pub(super) screen_color_note: &'a str,
+    /// The settings of the patch this deck runs, if it runs one.
+    pub(super) patch_parameters: Option<&'a [virtual_render::EffectParameterSchema]>,
+    pub(super) patch_problem: Option<&'a str>,
+    /// The patch an effect chosen since took the place of.
+    pub(super) shelved_patch: &'a mut Option<DeckPackageSlot>,
+    pub(super) effect_files: &'a FileStates,
+    pub(super) keying_note: &'a str,
+    /// Work on the picture beneath instead of a source of the deck's own.
+    pub(super) adjustment: &'a mut bool,
     pub(super) generator: virtual_generate::GeneratorStats,
     pub(super) generator_window: &'a mut bool,
 }
@@ -79,6 +89,24 @@ fn draw_source(
     actions: &mut Vec<UiAction>,
 ) {
     let palette = controls.palette;
+    let adjusting = !controls.show_mode || *controls.adjustment;
+    if adjusting {
+        ui.add_enabled_ui(!controls.show_mode, |ui| {
+            buttons::midi_toggle(
+                ui,
+                &format!("deck.{}.adjustment", id.index()),
+                &format!("Deck {} · Adjustment layer", id.label()),
+                controls.adjustment,
+                |ui, value| ui.checkbox(value, "Adjustment layer"),
+            )
+            .on_hover_text(
+                "Treat the picture of the layers beneath with this deck's effects, instead of showing a source. The level sets how much of it shows.",
+            );
+        });
+    }
+    if *controls.adjustment {
+        ui.weak("Works on the layers beneath. The deck's own source waits.");
+    }
     let generator = controls.generator;
     let generator_window = &mut *controls.generator_window;
     match &mixer.deck(id).state {
@@ -1398,6 +1426,29 @@ pub(super) fn package_parameter(
     }
 }
 
+/// Give a slot another package, set up as it comes. What the slot held before
+/// is lost, so a patch is put aside first.
+fn change_package(slot: &mut DeckPackageSlot, package: Option<&EffectDescriptor>) {
+    *slot = DeckPackageSlot {
+        bypassed: slot.bypassed,
+        mix: slot.mix,
+        package_id: package.map_or_else(String::new, |package| package.id.clone()),
+        parameters: package.map_or_else(Vec::new, default_parameters),
+        ..DeckPackageSlot::default()
+    };
+}
+
+pub(super) fn default_parameters(package: &EffectDescriptor) -> Vec<EffectParameterValue> {
+    package
+        .parameters
+        .iter()
+        .map(|parameter| EffectParameterValue {
+            id: parameter.id.clone(),
+            value: parameter.default,
+        })
+        .collect()
+}
+
 fn draw_deck_package_body(
     ui: &mut egui::Ui,
     id: DeckId,
@@ -1414,33 +1465,32 @@ fn draw_deck_package_body(
             .iter()
             .find(|candidate| candidate.id == slot.package_id)
             .map_or("Off", |package| package.name.as_str());
+        let name = if slot.patch.is_some() {
+            "Node patch"
+        } else {
+            name
+        };
         ui.label(widgets::strong(ui, name));
-    } else if algorithm_tiles(
-        ui,
-        &format!("deck.{}.algorithm", id.index()),
-        &format!("Deck {} · Algorithm", id.label()),
-        &mut slot.package_id,
-        packages,
-        palette,
-        accent,
-        true,
-        true,
-    ) {
-        slot.parameters = packages
-            .iter()
-            .find(|candidate| candidate.id == slot.package_id)
-            .map(|package| {
-                package
-                    .parameters
-                    .iter()
-                    .map(|parameter| EffectParameterValue {
-                        id: parameter.id.clone(),
-                        value: parameter.default,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        slot.modulation.fill(DeckPackageModulationRoute::default());
+    } else {
+        let mut chosen = slot.package_id.clone();
+        if algorithm_tiles(
+            ui,
+            &format!("deck.{}.algorithm", id.index()),
+            &format!("Deck {} · Algorithm", id.label()),
+            &mut chosen,
+            packages,
+            palette,
+            accent,
+            true,
+            true,
+        ) {
+            if slot.patch.is_some() {
+                *controls.shelved_patch = Some(slot.clone());
+            }
+            let package = packages.iter().find(|candidate| candidate.id == chosen);
+            change_package(slot, package);
+        }
+        draw_patch_row(ui, id, slot, controls.shelved_patch, palette, actions);
     }
 
     if slot.package_id.is_empty() {
@@ -1461,6 +1511,38 @@ fn draw_deck_package_body(
             widgets::slider_row(ui, "Wet", egui::Slider::new(&mut slot.mix, 0.0..=1.0));
         });
     });
+    if let Some(problem) = controls.patch_problem {
+        ui.colored_label(palette.danger, problem);
+    }
+    let context = EffectContext {
+        files: &slot.files,
+        file_states: controls.effect_files,
+        note: controls.keying_note,
+        palette,
+    };
+    if let Some(patch) = &slot.patch {
+        if !show_mode {
+            let patch = std::sync::Arc::clone(patch);
+            for node in &patch.graph.nodes {
+                super::nodes::draw_node_settings(
+                    ui,
+                    id,
+                    &patch,
+                    node,
+                    &mut slot.parameters,
+                    packages,
+                    &context,
+                    true,
+                    actions,
+                );
+            }
+            if let Some(schemas) = controls.patch_parameters {
+                draw_package_modulation(ui, id, &mut slot.modulation, &slot.package_id, schemas);
+            }
+        }
+        slot.sanitize();
+        return;
+    }
     let Some(package) = packages
         .iter()
         .find(|candidate| candidate.id == slot.package_id)
@@ -1475,110 +1557,85 @@ fn draw_deck_package_body(
         return;
     };
     if !show_mode {
-        if !package.presets.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.weak("Looks");
-                for preset in &package.presets {
-                    let response = buttons::midi_button(
-                        ui,
-                        &format!("deck.{}.look.{}", id.index(), preset.label),
-                        &format!("Deck {} · Look {}", id.label(), preset.label),
-                        |ui| ui.button(&preset.label),
-                    );
-                    let response = if preset.description.is_empty() {
-                        response
-                    } else {
-                        response.on_hover_text(&preset.description)
-                    };
-                    if response.clicked() {
-                        for (parameter_id, preset_value) in &preset.values {
-                            if let Some(value) = slot
-                                .parameters
-                                .iter_mut()
-                                .find(|value| value.id == *parameter_id)
-                            {
-                                value.value = *preset_value;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-        if package.id == keying::PACKAGE {
-            keying::draw(ui, id, slot, controls.screen_color_note, palette, actions);
-        }
-        let package_id = slot.package_id.clone();
-        package_parameters(ui, package, |ui, parameter| {
-            let index = slot
-                .parameters
-                .iter()
-                .position(|value| value.id == parameter.id)
-                .unwrap_or_else(|| {
-                    slot.parameters.push(EffectParameterValue {
-                        id: parameter.id.clone(),
-                        value: parameter.default,
-                    });
-                    slot.parameters.len() - 1
-                });
-            package_parameter(
-                ui,
-                parameter,
-                &mut slot.parameters[index].value,
-                ControlTarget::DeckEffectParameter {
-                    deck: id.index() as u8,
-                    parameter_key: effect_parameter_key(&package_id, &parameter.id),
-                },
-                actions,
-            );
-        });
-        draw_package_modulation(ui, id, slot, package);
+        let mut values = EffectValues {
+            place: EffectPlace::Deck(id),
+            parameters: &mut slot.parameters,
+        };
+        effect_body::draw(ui, package, &mut values, &context, actions);
+        draw_package_modulation(
+            ui,
+            id,
+            &mut slot.modulation,
+            &package.id,
+            &package.parameters,
+        );
     }
     slot.sanitize();
 }
 
-/// Lay a package's parameters out in columns, one block per named group.
-pub(super) fn package_parameters(
+/// The way from a single effect to a patch of nodes and back into it.
+fn draw_patch_row(
     ui: &mut egui::Ui,
-    package: &EffectDescriptor,
-    mut add: impl FnMut(&mut egui::Ui, &virtual_render::EffectParameterSchema),
+    id: DeckId,
+    slot: &mut DeckPackageSlot,
+    shelved: &mut Option<DeckPackageSlot>,
+    palette: ThemePalette,
+    actions: &mut Vec<UiAction>,
 ) {
-    let mut groups: Vec<(&str, Vec<&virtual_render::EffectParameterSchema>)> = Vec::new();
-    for parameter in &package.parameters {
-        let group = parameter.group.trim();
-        match groups.last_mut() {
-            Some((name, members)) if *name == group || group.is_empty() => members.push(parameter),
-            _ => groups.push((group, vec![parameter])),
+    ui.horizontal(|ui| {
+        let running = slot.patch.is_some();
+        let hint = if running {
+            "This deck runs a patch of nodes. Choose an effect above to replace it."
+        } else if shelved.is_some() {
+            "Back to the patch this deck ran before"
+        } else {
+            "Run several effects on this deck, wired together. It starts from the effect chosen now."
+        };
+        if buttons::midi_button(
+            ui,
+            &format!("deck.{}.algorithm.patch", id.index()),
+            &format!("Deck {} · Node patch", id.label()),
+            |ui| {
+                algorithm_tile(
+                    ui,
+                    "Node patch",
+                    running,
+                    palette,
+                    palette.deck_color(id),
+                    true,
+                )
+                .on_hover_text(hint)
+            },
+        )
+        .clicked()
+            && !running
+        {
+            *slot = match shelved.take() {
+                Some(patch) => patch,
+                None => super::nodes::patch_of(slot),
+            };
         }
-    }
-    if groups.is_empty() {
-        return;
-    }
-    widgets::columns(ui, groups.len(), 250.0, |ui, index| {
-        let (name, members) = &groups[index];
-        if !name.is_empty() {
-            widgets::title(ui, name);
+        if running && ui.button("Edit nodes…").clicked() {
+            actions.push(UiAction::EditNodes(id));
         }
-        for parameter in members {
-            add(ui, parameter);
-        }
-        ui.add_space(4.0);
     });
 }
 
 fn draw_package_modulation(
     ui: &mut egui::Ui,
     id: DeckId,
-    slot: &mut DeckPackageSlot,
-    package: &EffectDescriptor,
+    routes: &mut [DeckPackageModulationRoute],
+    package_id: &str,
+    parameters: &[virtual_render::EffectParameterSchema],
 ) {
-    let active = slot.modulation.iter().filter(|route| route.enabled).count();
+    let active = routes.iter().filter(|route| route.enabled).count();
     egui::CollapsingHeader::new(format!(
         "Package modulation · {active}/{} routes",
-        slot.modulation.len()
+        routes.len()
     ))
     .id_salt(("deck-package-modulation", id.index()))
     .show(ui, |ui| {
-        for (route_index, route) in slot.modulation.iter_mut().enumerate() {
+        for (route_index, route) in routes.iter_mut().enumerate() {
             ui.horizontal_wrapped(|ui| {
                 buttons::midi_toggle(
                     ui,
@@ -1592,20 +1649,19 @@ fn draw_package_modulation(
                     ("deck-package-mod-source", id.index(), route_index),
                     &mut route.source,
                 );
-                let selected = package
-                    .parameters
+                let selected = parameters
                     .iter()
                     .find(|parameter| {
-                        effect_parameter_key(&package.id, &parameter.id) == route.parameter_key
+                        effect_parameter_key(package_id, &parameter.id) == route.parameter_key
                     })
                     .map_or("Choose parameter", |parameter| parameter.label.as_str());
                 egui::ComboBox::from_id_salt(("deck-package-mod-target", id.index(), route_index))
                     .selected_text(selected)
                     .show_ui(ui, |ui| {
-                        for parameter in &package.parameters {
+                        for parameter in parameters {
                             ui.selectable_value(
                                 &mut route.parameter_key,
-                                effect_parameter_key(&package.id, &parameter.id),
+                                effect_parameter_key(package_id, &parameter.id),
                                 &parameter.label,
                             );
                         }

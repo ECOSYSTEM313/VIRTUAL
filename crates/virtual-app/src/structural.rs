@@ -22,6 +22,7 @@ pub(crate) struct StructuralSnapshot {
     blend_modes: [LayerBlendMode; 4],
     solo: [bool; 4],
     bypassed: [bool; 4],
+    adjustments: [bool; 4],
     effect_slots: [[virtual_render::EffectSlot; 3]; 4],
     mirror: [bool; 4],
     lfos: [DeckLfos; 4],
@@ -40,6 +41,7 @@ impl StructuralSnapshot {
             blend_modes: ui.blend_modes,
             solo: ui.solo,
             bypassed: ui.bypassed,
+            adjustments: ui.adjustments,
             effect_slots: ui.effects.map(|effects| effects.slots),
             mirror: ui.effects.map(|effects| effects.mirror),
             lfos: ui.lfos,
@@ -63,6 +65,7 @@ impl StructuralSnapshot {
         ui.blend_modes = self.blend_modes;
         ui.solo = self.solo;
         ui.bypassed = self.bypassed;
+        ui.adjustments = self.adjustments;
         ui.lfos = self.lfos;
         ui.deck_packages = self.deck_packages.clone();
         ui.master_effects = self.master_effects.clone();
@@ -114,6 +117,12 @@ impl StructuralSnapshot {
                 format!("{root}.bypassed"),
                 self.bypassed[deck],
                 next.bypassed[deck],
+            );
+            changed_bool(
+                &mut commands,
+                format!("{root}.adjustment"),
+                self.adjustments[deck],
+                next.adjustments[deck],
             );
             changed_bool(
                 &mut commands,
@@ -223,6 +232,11 @@ pub(crate) fn apply_session_parameters(
             &format!("{root}.bypassed"),
         );
         assign_bool(
+            &mut ui.adjustments[deck],
+            parameters,
+            &format!("{root}.adjustment"),
+        );
+        assign_bool(
             &mut ui.effects[deck].mirror,
             parameters,
             &format!("{root}.effects.mirror"),
@@ -250,6 +264,16 @@ fn apply_deck_package(
     assign_f32(&mut package.mix, parameters, &format!("{root}.mix"));
     if let Some(value) = text_at(parameters, &format!("{root}.package_id")) {
         package.package_id = value.to_owned();
+    }
+    if let Some(patch) = text_at(parameters, &format!("{root}.patch")) {
+        // A patch that cannot be read leaves the deck without one.
+        package.patch = serde_json::from_str::<virtual_graph::DeckPatch>(patch)
+            .ok()
+            .filter(|patch| patch.validate().is_ok())
+            .map(std::sync::Arc::new);
+    }
+    if let Some(files) = files_at(parameters, &root) {
+        package.files = files;
     }
     if let Some(ids) = text_at(parameters, &format!("{root}.parameter_ids")) {
         package.parameters = ids
@@ -286,6 +310,26 @@ fn apply_deck_package(
         assign_f32(&mut route.amount, parameters, &format!("{path}.amount"));
     }
     package.sanitize();
+}
+
+/// The files an effect was given, as [`changed_files`] wrote them.
+fn files_at(
+    parameters: &BTreeMap<String, ParameterValue>,
+    root: &str,
+) -> Option<virtual_graph::EffectFiles> {
+    serde_json::from_str(text_at(parameters, &format!("{root}.files"))?).ok()
+}
+
+fn changed_files(
+    commands: &mut Vec<CommandOperation>,
+    root: &str,
+    old: &virtual_graph::EffectFiles,
+    new: &virtual_graph::EffectFiles,
+) {
+    let text = |files| serde_json::to_string(files).unwrap_or_default();
+    if old != new {
+        changed_text(commands, format!("{root}.files"), &text(old), &text(new));
+    }
 }
 
 pub(crate) fn session_parameters(
@@ -402,6 +446,9 @@ fn apply_master_effect_structure(ui: &mut UiState, parameters: &BTreeMap<String,
         );
         if let Some(value) = text_at(parameters, &format!("{root}.package_id")) {
             effect.package_id = value.to_owned();
+        }
+        if let Some(files) = files_at(parameters, &root) {
+            effect.files = files;
         }
         if let Some(ids) = text_at(parameters, &format!("{root}.parameter_ids")) {
             effect.parameters = ids
@@ -761,6 +808,22 @@ fn diff_deck_package(
         &old.package_id,
         &new.package_id,
     );
+    // Where the nodes sit is not part of the show, so moving one is not
+    // worth a record.
+    let shape = |slot: &DeckPackageSlot| {
+        slot.patch
+            .as_ref()
+            .map(|patch| (patch.graph.clone(), patch.files.clone()))
+    };
+    if shape(old) != shape(new) {
+        let text = |slot: &DeckPackageSlot| {
+            slot.patch.as_ref().map_or_else(String::new, |patch| {
+                serde_json::to_string(patch.as_ref()).unwrap_or_default()
+            })
+        };
+        changed_text(commands, format!("{root}.patch"), &text(old), &text(new));
+    }
+    changed_files(commands, &root, &old.files, &new.files);
     let old_ids = old
         .parameters
         .iter()
@@ -858,6 +921,7 @@ fn diff_master_effects(
             &old.package_id,
             &new.package_id,
         );
+        changed_files(commands, &root, &old.files, &new.files);
         let old_ids = old
             .parameters
             .iter()

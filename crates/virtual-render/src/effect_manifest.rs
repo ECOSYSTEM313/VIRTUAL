@@ -47,6 +47,8 @@ pub struct EffectManifest {
     pub parameters: Vec<EffectParameterSchema>,
     #[serde(default)]
     pub presets: Vec<EffectPresetSchema>,
+    #[serde(default)]
+    pub wheels: Vec<EffectWheelSchema>,
 }
 
 impl EffectManifest {
@@ -108,10 +110,52 @@ pub enum EffectHistoryResource {
     PreviousSlotOutput,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// What a package reads besides its input and settings.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EffectResourceSchema {
     #[serde(default)]
     pub history: EffectHistoryResource,
+    /// `deck-v1`, binding 6: what the audience sees under this deck.
+    #[serde(default)]
+    pub layers_below: Option<EffectBelowResource>,
+    /// `deck-v1`, binding 7: a still picture the operator chooses.
+    #[serde(default)]
+    pub picture: Option<EffectFileResource>,
+    /// `deck-v1`, binding 8: a color lookup table the operator chooses.
+    #[serde(default)]
+    pub lut: Option<EffectFileResource>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EffectBelowResource {
+    /// The layers below take a pass of their own. It is skipped while this
+    /// parameter is zero.
+    #[serde(default, rename = "while")]
+    pub while_parameter: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EffectFileResource {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Parameters shown together as one color wheel. They stay ordinary
+/// parameters to controllers, modulation and saved shows.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EffectWheelSchema {
+    pub label: String,
+    pub red: String,
+    pub green: String,
+    pub blue: String,
+    pub level: String,
+}
+
+impl EffectWheelSchema {
+    pub fn parameters(&self) -> [&str; 4] {
+        [&self.red, &self.green, &self.blue, &self.level]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -177,8 +221,9 @@ pub struct EffectDescriptor {
     pub abi: EffectPackageAbi,
     pub parameters: Vec<EffectParameterSchema>,
     pub pass_count: usize,
-    pub history: EffectHistoryResource,
+    pub resources: EffectResourceSchema,
     pub presets: Vec<EffectPresetSchema>,
+    pub wheels: Vec<EffectWheelSchema>,
 }
 
 impl EffectDescriptor {
@@ -302,7 +347,6 @@ pub fn discover_effect_packages(root: impl AsRef<Path>) -> EffectRegistry {
                     continue;
                 }
                 let pass_count = package.manifest.pass_entries().len();
-                let history = package.manifest.resources.history;
                 let targets = package.manifest.resolved_targets();
                 let abi = package.manifest.resolved_abi();
                 registry.effects.push(EffectDescriptor {
@@ -314,8 +358,9 @@ pub fn discover_effect_packages(root: impl AsRef<Path>) -> EffectRegistry {
                     abi,
                     parameters: package.manifest.parameters,
                     pass_count,
-                    history,
+                    resources: package.manifest.resources,
                     presets: package.manifest.presets,
+                    wheels: package.manifest.wheels,
                 });
             }
             Err(error) => {
@@ -501,6 +546,47 @@ fn validate_manifest(manifest: &EffectManifest) -> Result<(), EffectManifestErro
             EffectParameterControl::Slider | EffectParameterControl::Toggle => {}
         }
     }
+    let resources = &manifest.resources;
+    let gate = resources
+        .layers_below
+        .as_ref()
+        .and_then(|below| below.while_parameter.as_deref());
+    if gate.is_some_and(|gate| !ids.contains(gate)) {
+        return Err(EffectManifestError::Invalid(
+            "layers_below depends on an unknown parameter".to_owned(),
+        ));
+    }
+    if (resources.layers_below.is_some() || resources.picture.is_some() || resources.lut.is_some())
+        && manifest.resolved_abi() != EffectPackageAbi::DeckV1
+    {
+        return Err(EffectManifestError::Invalid(
+            "layers_below, picture and lut need the deck-v1 ABI".to_owned(),
+        ));
+    }
+    if resources
+        .picture
+        .iter()
+        .chain(&resources.lut)
+        .any(|file| file.label.trim().is_empty())
+    {
+        return Err(EffectManifestError::Invalid(
+            "a file resource needs a label".to_owned(),
+        ));
+    }
+    let mut on_wheels = HashSet::new();
+    for wheel in &manifest.wheels {
+        if wheel.label.trim().is_empty()
+            || !wheel
+                .parameters()
+                .iter()
+                .all(|id| ids.contains(id) && on_wheels.insert(*id))
+        {
+            return Err(EffectManifestError::Invalid(format!(
+                "color wheel {:?} needs four parameters of its own",
+                wheel.label
+            )));
+        }
+    }
     let mut preset_ids = HashSet::new();
     for preset in &manifest.presets {
         if !valid_id(&preset.id)
@@ -672,7 +758,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../effects");
         let registry = discover_effect_packages(root);
         assert!(registry.errors.is_empty(), "{:?}", registry.errors);
-        assert_eq!(registry.effects.len(), 24);
+        assert_eq!(registry.effects.len(), 25);
         assert!(
             registry
                 .effects
@@ -694,7 +780,7 @@ mod tests {
         );
         assert!(registry.effects.iter().any(|effect| {
             effect.id == "temporal-melt"
-                && effect.history == EffectHistoryResource::PreviousSlotOutput
+                && effect.resources.history == EffectHistoryResource::PreviousSlotOutput
         }));
         for (id, parameter_count) in [
             ("chromatic-split", 3),
