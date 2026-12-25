@@ -42,7 +42,8 @@ pub fn is_automatable(target: ControlTarget) -> bool {
 /// The curve belongs to the keyframe the segment *starts* at, which is what a
 /// drawing tool implies: grabbing a point and changing its curve reshapes the
 /// span to its right.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CurveType {
     #[default]
     Linear,
@@ -69,7 +70,7 @@ impl CurveType {
     }
 
     /// Shape a normalized 0–1 span position into a 0–1 blend weight.
-    fn shape(self, t: f64) -> f64 {
+    pub(crate) fn shape(self, t: f64) -> f64 {
         let t = t.clamp(0.0, 1.0);
         match self {
             Self::Linear => t,

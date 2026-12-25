@@ -3695,6 +3695,7 @@ version = "0.1.0"
 dependencies = [
  "rustfft",
  "serde",
+ "serde_json",
  "thiserror 2.0.19",
 ]
 
@@ -3732,6 +3733,7 @@ name = "virtual-io"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "crc32fast",
  "log",
  "midir",
  "serde",

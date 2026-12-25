@@ -356,7 +356,9 @@ impl State {
         if let Some(beat) = update.beat {
             // Phase, not tempo: a follower that only matched BPM would slide
             // a whole bar away from its master over a long set.
-            self.launches.anchor_clock(&mut self.tempo, beat, elapsed);
+            if self.launches.anchor_clock(&mut self.tempo, beat, elapsed) {
+                self.ui.cues.runner.resync(self.tempo, elapsed);
+            }
         }
     }
 
@@ -644,7 +646,7 @@ impl State {
         }
     }
 
-    fn publish_osc_control(&self, update: ControlUpdate) {
+    pub(crate) fn publish_osc_control(&self, update: ControlUpdate) {
         if let Some((address, value)) = crate::osc::feedback_for_control(update) {
             self.publish_osc_value(&address, value);
         }
@@ -722,7 +724,9 @@ impl State {
         let feedback_value = match update.target {
             ControlTarget::DeckRestart(_)
             | ControlTarget::ClipLaunch { .. }
-            | ControlTarget::SceneLaunch(_) => update.value,
+            | ControlTarget::SceneLaunch(_)
+            | ControlTarget::Cue(_)
+            | ControlTarget::SnapshotRecall(_) => update.value,
             target => current_control_value(&self.ui, &self.mixer, &self.transports, target),
         };
         self.publish_osc_control(ControlUpdate {
@@ -800,6 +804,16 @@ impl State {
             ControlTarget::UiButton(key) => {
                 if update.value >= 0.5 {
                     self.ui.pending_buttons.insert(key);
+                }
+            }
+            ControlTarget::Cue(control) => {
+                if update.value >= 0.5 {
+                    self.cue_control(control, now);
+                }
+            }
+            ControlTarget::SnapshotRecall(index) => {
+                if update.value >= 0.5 {
+                    self.recall_snapshot_at(usize::from(index), now);
                 }
             }
             ControlTarget::LayerReset => {
@@ -937,6 +951,8 @@ fn command_for_control(update: ControlUpdate) -> Option<CommandOperation> {
                 | ControlTarget::DeckLayerDown(_)
                 | ControlTarget::LayerReset
                 | ControlTarget::UiButton(_)
+                | ControlTarget::Cue(_)
+                | ControlTarget::SnapshotRecall(_)
         )
     {
         return None;

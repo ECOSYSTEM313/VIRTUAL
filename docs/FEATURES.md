@@ -10,7 +10,7 @@ This matrix reflects the current source tree, not the aspirational MVP notes.
 | Import | File/folder drag/drop, bounded recursive scanning, deterministic slot assignment, probing, thumbnails, first-frame launch previews, movie metadata and PNG/JPEG stills |
 | Codecs | Direct HAP family path plus FFmpeg fallback for conventional codecs |
 | Cameras | AVFoundation discovery/manual ID, requested size/FPS and any-deck assignment |
-| Generators | Fourteen recursive 2D/3D line-geometry sources (trees, spirals, mandala, Koch, crystal, web, Sierpinski, dragon, Hilbert, H-tree, Pythagoras, tetrahedron, Menger, geodesic) rendered per deck with live shape, camera, colour, trails and audio controls, a 200k-segment budget, seeded randomness, recording and project persistence — see [generators](GENERATORS.md) |
+| Generators | 38 procedural deck sources: recursive 2D/3D shapes, sound-drawn spectrum and oscilloscope pictures, moving scenes (tunnel, starfield, plexus, flow field, attractors) and full-frame fields (plasma, liquid, Julia set, cells, reaction-diffusion). Palettes, glow, kaleidoscope, trails, echoes, tempo sync, beat pulse and three modulators; ready-made looks, Surprise me, Mutate with Back, and saved looks that cues can recall — see [generators](GENERATORS.md) |
 | Playback | Play, pause, restart, freeze, seek, loop/one-shot, 0.25–4× speed and per-slot In/Out ranges |
 | Timing | Exact timestamps, bounded keyframe indexes, indexed conventional-codec reopen, bounded schedulers and generation-safe stale-frame rejection |
 | Triggering | Immediate, next-beat and next-bar clip/scene launches, per-slot restart/resume and BPM-relative beat duration |
@@ -22,6 +22,9 @@ This matrix reflects the current source tree, not the aspirational MVP notes.
 | OSC | Bounded OSC 1.0 UDP input/output, nested bundles, NTP-timetag scheduling, initial state snapshots, live health counters and origin-aware routes for mixer, decks, clips, scenes, tempo and output |
 | Musical control | Manual BPM, Tap, half/double, beat/bar phase and synchronized LFO divisions |
 | Clip envelopes | Up to eight per-clip curves over the clip's play range driving its deck, the crossfader or master; linear, smooth, step and exponential segments, ramp and gate shapes, saved with the project |
+| Timeline looks | Per-clip opacity, motion, crop and 24 effect amounts with keyframes (linear, smooth, step, exponential), picture and sound fades, and dissolve, dip, wipe, push and zoom transitions with easing and audio cross-fades; the same result live, in the Program preview and in movie export |
+| Cues and snapshots | An ordered cue list with Go, Next, Previous, Hold and Cancel; immediate, beat, bar, timed-follow and timeline-frame starts; clip, scene, snapshot, timeline, blackout, freeze and tempo actions; mix snapshots with partial recall and fades that give way to the operator; rehearsal without touching Program; a large cue strip in Show Mode; per-cue warnings; keyboard, MIDI, OSC and journaling |
+| Show preparation | A show check with accepted exceptions, a signed-off checklist saved with the show and a JSON report; show packs with every media file and non-bundled effect, a checksum manifest and a check of the copy |
 | Audio modulation | Native input capture with interface channel selection, bounded queue, RMS/FFT bands, 8-band spectrum EQ with per-band gain and dB scale, transient, adaptive normalization, live meters, band-to-control mappings (continuous, trigger, gate) and thirteen audio plus beat/bar matrix sources |
 | Persistence | Atomic background save with persistent pending/failure status, save-before-open, autosave, recovery, asynchronous restore, automatic v1–v5-to-v6 loading, show-folder-relative media paths, stable project/take identity, deterministic seeds, active graph metadata and missing-media relinking |
 | Operator safety | Selected-deck primary editor, direct deck-row targeting, Show Mode performance lock enforced at UI and action level, fixed (non-scrolling) emergency toolbar, preflight rail covering devices, effects and saves, text-safe keyboard shortcuts and button/keyboard clip deletion |
@@ -38,7 +41,7 @@ This matrix reflects the current source tree, not the aspirational MVP notes.
 | Performance | Bounded workers, reusable CPU RGBA frame leases, 29.5 MB maximum first-frame cache, capped keyframe indexes, deterministic decoder faults and accelerated/extended soak coverage | Physical-media and show-machine soak certification |
 | Typed graph runtime | Versioned typed node contracts, six rate domains, validation, explicit feedback rules, deterministic scheduling, immutable plans, resource lifetime reuse and GPU/memory budgets; the 11-node four-deck graph lowers to authoritative fused-composite, master-effect and output stages | Add executors beyond the compatibility graph, complete color/resolution inference and independently execute nodes that cannot be fused |
 | Live transactions | Isolated shadow graphs, all-or-nothing preparation, last-known-good retention and frame/beat/bar/timecode commit scheduling | Graph editor/preview UI, prewarming and live operator commit controls |
-| Performance replay | Serializable show commands, session state, checkpoints, deterministic replay and versioned JSONL journals; operators can start named takes, add labeled timeline markers, scrub full journal history into named branches, safely manage take metadata, export/archive unique bundle copies and edit scoped deterministic seeds | Add marker editing plus portable project/media manifests |
+| Performance replay | Serializable show commands, session state, checkpoints, deterministic replay and versioned JSONL journals; operators can start named takes, add labeled timeline markers, scrub full journal history into named branches, safely manage take metadata, export/archive unique bundle copies and edit scoped deterministic seeds | Add marker editing and carry takes in show packs |
 
 The current shader/package boundary and the phased per-deck upgrade are detailed
 in [Shader system](SHADER_SYSTEM.md). Stateless algorithmic packages now run on
@@ -47,8 +50,9 @@ target-specific `deck-v1` GPU contract.
 
 ## Not implemented
 
+- External timecode (LTC/MTC) input, cue groups and an isolated picture of the next cue
 - OSC route expansion/discovery and Syphon/Spout
 - Configurable keyboard shortcuts and MIDI controller feedback
-- Clip effects, transitions and keyframes on the Edit timeline
+- Timeline titles, masks and nested sequences
 - Developer ID signing, notarization and a pre-macOS-26 FFmpeg build (`--portable` bundles Homebrew FFmpeg)
 - Graph editor, Score view, Spatial view and compiled GPU node execution

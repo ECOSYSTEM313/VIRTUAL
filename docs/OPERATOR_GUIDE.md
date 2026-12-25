@@ -88,8 +88,8 @@ cargo run --release -p virtual-app
 ## Preflight and Show Mode
 
 The window is one top bar, one workspace and one status bar. The top bar holds
-the **File** menu, the workspace tabs (**Perform**, **Edit**, **Audio**,
-**Setup**), tempo and quantize, **MIDI**, **Theme**, **Show mode**, **Freeze**
+the **File** menu, the workspace tabs (**Perform**, **Edit**, **Cues**,
+**Audio**, **Setup**), tempo and quantize, **MIDI**, **Theme**, **Show mode**, **Freeze**
 and **BLACKOUT**. In every workspace except Edit, the **Program** panel on the
 right keeps the live picture, crossfader, master, layers and output buttons in
 reach. Drag its edge to resize it.
@@ -100,8 +100,21 @@ requested audio input that is disconnected, rejected master or deck effect
 reloads and effect-registry errors, unsaved project changes, and saves that
 are still pending or have failed. **Ready for show** means every one of these
 is clear; audio, MIDI and OSC remain optional unless the project actually uses
-them. Hover it to see which effect check failed. The right end shows
-connection lamps and the frame rate.
+them. The right end shows connection lamps and the frame rate.
+
+Click the summary to open the **Show check**, which lists every check with its
+result; hover a result for the exact clip, device or file.
+
+- **Accept** goes on with a failed check as it is, so it no longer counts
+  against **Ready for show**. If the trouble clears and comes back, it has to be
+  accepted again. Accepting is never saved.
+- **Signed off by hand** is the crew's own checklist. **Add the usual ones**
+  starts it off. Unsigned lines count against **Ready for show**. The list and
+  its signatures are saved with the show; **Clear signatures** opens every line
+  again for the next night.
+- **Save report…** writes the results to a JSON file.
+
+The check informs; it does not stop you from entering Show Mode.
 
 Both bars stay on screen however far a workspace is scrolled. Conditions that
 change what the controls do (a failed save, a frozen program, a timeline
@@ -274,6 +287,17 @@ reports recording drops. Recordings use uncompressed RGBA MOV for predictable,
 encoder-free capture, so allow roughly 6.6 GB per minute at 720p30 or 14.9 GB
 per minute at 1080p30. Short capture loops are the intended first workflow;
 compressed recording is a planned upgrade.
+
+## Generators
+
+A deck can draw its own picture instead of playing a clip. Load one from the
+deck's source list; its window opens by itself. Start with a picture under
+**Looks**, press **Surprise me** for something new or **Mutate** for a variation,
+and **Back** if you liked the last one better. **Keep this look** saves it with
+the project for any deck and for cues.
+
+The patterns on the **Sound** tab need a connected audio input. See
+[Generators](GENERATORS.md) for every pattern and control.
 
 ## Effects
 
@@ -493,6 +517,121 @@ clip's In and Out points.
 - A clip without a known length holds the curve's first value.
 - Envelopes are saved in the project and locked in Show Mode, where they keep
   playing.
+
+## Timeline clip looks and transitions
+
+In the **Edit** workspace, double-click a clip on the timeline, or select it
+and open the **Clip** tab next to **Source**. Clicking a linked clip selects
+its picture and sound together; the buttons at the top of the tab switch
+between them. Pause and release the timeline before editing.
+
+**Fades.** Set *Fade in* and *Fade out* in frames. They fade the picture on a
+video track and the sound on an audio track.
+
+**Look.** Opacity, scale, position and rotation are always listed; **Add
+effect** adds crops and color, geometry and stylize effects.
+
+- Opacity and scale multiply the deck's own; position, rotation and crop add to
+  it; an effect replaces the deck's amount for that effect while the clip is on
+  screen. The deck's controls are not changed.
+- An effect also shows when its stage is bypassed on the deck. The deck's own
+  amounts in that stage stay off.
+- To give a look to other clips, copy a clip (`Cmd/Ctrl+C`), select them and
+  press `Cmd/Ctrl+Alt+V`.
+
+**Keyframes.** Put the playhead on the clip and click the diamond beside a
+setting. From then on, changing it sets a keyframe at the playhead. The arrows
+step between keyframes, and +/− adds or removes one. In the curve, click to add
+a keyframe, drag to move it and right-click to remove it; select one to choose
+how it reaches the next. Click the diamond again to stop animating and keep the
+current value. Keyframes stay on their frames through trims and razor cuts, and
+spread out or close up when the speed changes.
+
+**Transitions.** `Cmd/Ctrl+D` adds a dissolve where the selected clip starts, or
+at the cut nearest the playhead, and removes it when there is one. Choose the
+kind and length in the Clip tab. Linked sound cross-fades with its picture.
+
+- A transition is centred on a cut between two touching clips. All kinds but
+  **Dip** show both clips at once, so each needs spare source beyond the cut. A
+  length that does not fit is shortened, and the status line says so.
+- Moving the clips apart removes their transition. Undo restores it.
+- **Push** moves both pictures across the frame edge to edge, and **Zoom**
+  dives into one and out of the next. The easing menu sets how the picture
+  moves through a transition; sound always cross-fades evenly.
+- **Live playback:** with **Drive live Program** on, transitions play as they do
+  in the preview. VIRTUAL opens the second clip 1.5 seconds ahead of the cut.
+  If its file is not ready in time the transition plays as a cut, and the
+  status line says when a file could not be read. A Program up to 1440p runs
+  transitions on two decks at once, a larger one on one deck; the lower tracks
+  cut. Plain cuts between files are read ahead in the same way, so a deck does
+  not go black while its decoder starts.
+
+**Export…** renders all of this to the movie. A **Timeline…** (OpenTimelineIO)
+export carries dissolves; looks, fades, gains and other transitions are stored as
+VIRTUAL metadata, and the status line lists what other applications will not
+show.
+
+## Cues and snapshots
+
+The **Cues** workspace holds the prepared order of the show. **Go** fires the
+next cue; everything a cue does happens together.
+
+**Snapshots** store the mix: levels, buses, blend modes, mutes, motion, effects,
+modulation, crossfader, layers and master. They do not store what the decks
+play, blackout, freeze, audio mappings or output settings. **Capture** stores
+the mix as it stands and **Update** replaces it. The button at the end of the
+row chooses which decks and which parts a recall changes. Hover **Recall** to
+see what it would change now.
+
+**Record cue** makes a snapshot and a cue that launches the clips now playing
+and recalls that mix. A deck that is generating has its look saved in the project
+and brought back by the cue. Cameras are not recorded. **Add empty** starts from
+nothing. A cue can launch a clip or scene, bring in a saved
+[generator look](GENERATORS.md), recall a snapshot, play the timeline from a frame, release it, set
+blackout or freeze, and set the tempo.
+
+- **Starts** is when the cue fires after it is called: at once, on the beat or
+  on the bar. This is the cue's own setting; the quantize menu in the top bar
+  is not applied as well.
+- **Fade** is how long its snapshot takes to arrive.
+- **Then** calls the next cue by itself, that long after this one fires.
+- **Timeline** also fires it when the armed timeline plays through that frame,
+  exactly there. The frame belongs to whichever sequence is open.
+
+| Control | Key | What it does |
+|---|---|---|
+| Go | `Enter` | Fires the next cue. A second press within ¼ second is ignored. While held, resumes instead |
+| Next / Previous | `Page Down` / `Page Up` | Moves which cue is next. Nothing fires |
+| Hold | | Pauses waits, follows, fades and the armed timeline; again to resume |
+| Cancel | | Drops what is waiting, following or fading. What has happened stays |
+
+The keys act where the cue controls are on screen: in this workspace and in Show
+Mode. All five controls, and the first 32 snapshots, can be mapped to MIDI and
+have [OSC addresses](OSC.md). Double-click a cue to make it the next one.
+`Cmd/Ctrl+Z` undoes edits to cues and snapshots.
+
+**During a fade your hands win.** A fader you move leaves the fade and stays
+where you put it; so does one moved by a controller, an audio mapping or a clip
+envelope. Changing a switch on a deck, such as its mute or an effect slot, takes
+that whole deck out of the fade. LFO rates and other switches change at the
+start of a fade, not gradually. A mute fades the deck out first.
+
+**Rehearse** runs the list with its real timing without touching Program. It
+shows what would have fired but not a picture of it. Show Mode turns it off.
+
+**In Show Mode** a cue strip above the clip grid shows the next cue and its
+notes in large type, the last cue fired, and what is waiting or fading.
+
+A cue marked **CHECK** will not work as it stands: an empty or offline clip, a
+deleted snapshot, a missing effect, a frame past the end of the timeline, or a
+clip launch while an earlier cue has given the decks to the timeline. These
+also count in the status bar. A cue that is called anyway does what it can and
+says what it could not do.
+
+Every cue and recall is written to the session journal. Long fades leave a point
+there every second.
+
+There is no timecode input, so cues cannot follow an external timecode.
 
 ## Audio-reactive modulation
 
@@ -809,6 +948,23 @@ or right-click any path-bearing slot and choose **Relink media…**. The native
 picker starts beside the previous file when that directory still exists.
 Relinking preserves the slot's In/Out trim, launch mode and beat duration. If
 the slot is live, a successful relink launches the replacement automatically.
+
+## Move a show to another machine
+
+**File → Pack show…** copies the show, every clip and timeline file it uses, and
+any effect package that does not come with VIRTUAL into a new folder. The copy
+continues in the background; **File → Stop packing** ends it and removes the
+unfinished folder. An existing folder is never written to.
+
+Open the `.virtual` file inside the pack on the other machine. Read the status
+line when packing ends: a pack made while media was missing says **INCOMPLETE**
+and names the files. Recorded takes stay behind.
+
+- Copy anything in the pack's `effects` folder into the other machine's effect
+  folder. VIRTUAL does not load effects from inside a pack.
+- **File → Check show pack…** reads every file back and compares it with the
+  pack's `show-pack.json`, to find files damaged or lost on the way. The project
+  file itself is not compared, since you may have saved over it.
 
 ## Pre-show checklist
 

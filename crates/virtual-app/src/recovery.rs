@@ -146,6 +146,7 @@ impl State {
             return Err(error).context("start recovered take");
         }
         self.performance_started = now;
+        self.ui.cues.halt();
 
         structural::apply_session_parameters(&mut self.ui, &mut self.mixer, &state.parameters);
         if let Some(ParameterValue::Text(value)) = state.parameters.get("launch.quantization") {

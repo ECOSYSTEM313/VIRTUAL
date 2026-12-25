@@ -394,9 +394,11 @@ pub(super) fn midi_targets() -> Vec<ControlTarget> {
         ControlTarget::MasterFreeze,
         ControlTarget::TapTempo,
     ];
+    targets.extend(virtual_core::cue::CueControl::ALL.map(ControlTarget::Cue));
     for slot in 0..8 {
         targets.push(ControlTarget::SceneLaunch(slot));
     }
+    targets.extend((0..virtual_core::MAPPED_SNAPSHOTS).map(ControlTarget::SnapshotRecall));
     for deck in 0..4 {
         targets.extend([
             ControlTarget::DeckLevel(deck),
@@ -476,6 +478,8 @@ pub(super) fn midi_target_label(target: ControlTarget) -> String {
             format!("Deck {} · Launch clip {}", deck_label(deck), slot + 1)
         }
         ControlTarget::SceneLaunch(slot) => format!("Scene · Launch {}", slot + 1),
+        ControlTarget::Cue(control) => format!("Cues · {}", control.label()),
+        ControlTarget::SnapshotRecall(index) => format!("Snapshot · Recall {}", index + 1),
         ControlTarget::EffectParameter { deck, effect, .. } => format!(
             "Deck {} · FX {}",
             deck_label(deck),

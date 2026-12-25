@@ -123,6 +123,10 @@ pub enum ControlTarget {
     LayerReset,
     /// Any on-screen button, by the stable hash of its UI key.
     UiButton(u64),
+    /// The cue list's transport.
+    Cue(crate::cue::CueControl),
+    /// Recalls the mix snapshot at this place in the list, from 0.
+    SnapshotRecall(u8),
 }
 
 impl ControlTarget {
@@ -167,7 +171,9 @@ impl ControlTarget {
             | Self::SceneLaunch(_)
             | Self::MasterEffectParameter { .. }
             | Self::LayerReset
-            | Self::UiButton(_) => None,
+            | Self::UiButton(_)
+            | Self::Cue(_)
+            | Self::SnapshotRecall(_) => None,
         }
     }
 }
@@ -365,7 +371,9 @@ fn note_mode_for(target: ControlTarget) -> MappingMode {
         | ControlTarget::DeckLayerUp(_)
         | ControlTarget::DeckLayerDown(_)
         | ControlTarget::LayerReset
-        | ControlTarget::UiButton(_) => MappingMode::Momentary,
+        | ControlTarget::UiButton(_)
+        | ControlTarget::Cue(_)
+        | ControlTarget::SnapshotRecall(_) => MappingMode::Momentary,
         ControlTarget::MasterBlackout
         | ControlTarget::MasterFreeze
         | ControlTarget::DeckMute(_)
@@ -373,7 +381,8 @@ fn note_mode_for(target: ControlTarget) -> MappingMode {
         | ControlTarget::DeckPlay(_)
         | ControlTarget::DeckFreeze(_)
         | ControlTarget::GeneratorParameter {
-            parameter: 43 | 44, ..
+            parameter: 43 | 44 | 51,
+            ..
         }
         | ControlTarget::LfoParameter { parameter: 0, .. }
         | ControlTarget::ModRouteParameter { parameter: 0, .. } => MappingMode::Toggle,
@@ -523,7 +532,7 @@ mod tests {
             note: 20,
             velocity: 12,
         };
-        for parameter in [43, 44] {
+        for parameter in [43, 44, 51] {
             let mut binding = MidiBinding::learned(
                 "pads",
                 note,

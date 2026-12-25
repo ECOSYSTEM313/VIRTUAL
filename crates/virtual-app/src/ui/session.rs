@@ -2,11 +2,13 @@
 use super::{UiAction, UiState};
 use crate::pool::MediaPool;
 use std::time::Instant;
+use virtual_core::CurveType;
 use virtual_core::sequence::{
     AUDIO_TRACK_BASE, DECK_COUNT, Edge, MAX_AUDIO_TRACKS, MAX_SEQUENCE_CLIPS, MAX_SEQUENCE_MARKERS,
     MAX_VIDEO_TRACKS, SequenceClip, SequenceMarker, SequenceRate, ShowSequence, is_audio,
     track_label,
 };
+use virtual_core::sequence_look::TransitionKind;
 use virtual_media::{ClipAddress, ClipBank, DeckId};
 
 const HEADER: f32 = 132.0;
@@ -154,6 +156,14 @@ pub(crate) enum Command {
     RemoveTrack(u8),
     /// Percent; negative plays backwards.
     SetSpeed(i32),
+    /// Set the transition at the selected cuts, or remove it.
+    Transition(Option<TransitionKind>),
+    /// Dissolve at the selected cuts, or remove what is there.
+    ToggleTransition,
+    /// Ease the transitions at the selected cuts.
+    EaseTransition(CurveType),
+    /// Give the selected clips the picture settings of the copied clip.
+    PasteLook,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -250,6 +260,16 @@ pub(crate) struct SessionEditor {
     pub(crate) bin_drag: Option<u64>,
     /// A speed being typed or dragged in the inspector: (clip, percent).
     speed_edit: Option<(u64, i32)>,
+    /// The Source monitor's place shows the selected clip's settings.
+    pub(super) clip_tab: bool,
+    /// Media selected when that tab opened; choosing other media closes it.
+    pub(super) clip_tab_source: Option<u64>,
+    /// Which clip of a selected linked group the inspector shows.
+    inspect: Option<u64>,
+    /// The parameter and keyframe open in the inspector's curve.
+    look: super::clip_look::LookEditor,
+    /// The pointer is still down on an inspector edit, which stays one undo step.
+    inspecting: bool,
     bin_search: String,
     bin_sort: BinSort,
     /// Bin shown in the media list; `None` shows every bin.
@@ -263,6 +283,8 @@ pub(crate) struct SessionEditor {
     clipboard: Vec<SequenceClip>,
     /// Pool assets that are single images, refreshed from the pool.
     pub(crate) stills: Vec<u64>,
+    /// Seconds of source each pool asset has, refreshed from the pool.
+    pub(crate) lengths: std::collections::HashMap<u64, f64>,
     /// A source edit requested from the keyboard; `true` inserts.
     source_edit: Option<bool>,
     fit_requested: bool,
@@ -301,6 +323,11 @@ impl Default for SessionEditor {
             marquee: None,
             bin_drag: None,
             speed_edit: None,
+            clip_tab: false,
+            clip_tab_source: None,
+            inspect: None,
+            look: Default::default(),
+            inspecting: false,
             bin_search: String::new(),
             bin_sort: BinSort::Name,
             bin_filter: None,
@@ -312,6 +339,7 @@ impl Default for SessionEditor {
             scrubbing: false,
             clipboard: Vec::new(),
             stills: Vec::new(),
+            lengths: Default::default(),
             source_edit: None,
             fit_requested: false,
             reveal_playhead: false,
@@ -327,6 +355,16 @@ impl Default for SessionEditor {
 struct After {
     select: Option<Vec<u64>>,
     frame: Option<u64>,
+    /// Said once the edit is in.
+    note: Option<String>,
+}
+
+/// Start a new row if the next `width` points do not fit. A wrapped row only
+/// does this by itself for plain widgets, not for groups of them.
+fn break_before(ui: &mut egui::Ui, width: f32) {
+    if ui.available_size_before_wrap().x < width {
+        ui.end_row();
+    }
 }
 
 fn limit(fps: u32) -> u64 {
@@ -338,7 +376,38 @@ impl SessionEditor {
         !self.armed && !self.playing
     }
 
-    fn commit(&mut self, sequence: &mut ShowSequence, mut next: ShowSequence) -> bool {
+    fn commit(&mut self, sequence: &mut ShowSequence, next: ShowSequence) -> bool {
+        self.commit_step(sequence, next, false)
+    }
+
+    /// Commit what the inspector changed. Everything one press of the pointer
+    /// does, such as dragging a slider, is a single undo step.
+    fn commit_inspector(
+        &mut self,
+        sequence: &mut ShowSequence,
+        next: ShowSequence,
+        pointer_down: bool,
+    ) {
+        let continues = self.inspecting && pointer_down;
+        let changed = self.commit_step(sequence, next, continues);
+        self.inspecting = pointer_down && (continues || changed);
+    }
+
+    /// Source frames an asset has at a rate, when that is known and limited.
+    fn source_length(&self, rate: SequenceRate) -> impl Fn(&SequenceClip) -> Option<u64> + '_ {
+        move |clip| {
+            self.lengths
+                .get(&clip.asset)
+                .map(|seconds| rate.frames_floor(*seconds))
+        }
+    }
+
+    fn commit_step(
+        &mut self,
+        sequence: &mut ShowSequence,
+        mut next: ShowSequence,
+        continues: bool,
+    ) -> bool {
         // Every frame of a still is the same picture, so razor, head trims and
         // slips must not leave it pointing past frame zero.
         for clip in &mut next.clips {
@@ -349,19 +418,66 @@ impl SessionEditor {
         if next == *sequence {
             return false;
         }
+        // An edit can part two clips or use up the source a transition needs.
+        let dropped = next.settle_transitions(&self.source_length(next.rate()));
+        if next == *sequence {
+            return false;
+        }
         if let Err(error) = next.validate() {
             self.status = error.into();
             return false;
         }
-        if self.undo.len() == UNDO_STEPS {
-            self.undo.remove(0);
+        if !continues {
+            if self.undo.len() == UNDO_STEPS {
+                self.undo.remove(0);
+            }
+            self.undo.push(sequence.clone());
         }
-        self.undo.push(sequence.clone());
         self.redo.clear();
         *sequence = next;
         self.seek_requested = true;
         self.status.clear();
+        if dropped > 0 {
+            self.status = format!(
+                "{dropped} transition(s) removed: the clips no longer meet, or there is no spare source left"
+            );
+        }
         true
+    }
+
+    /// Clips whose starting cut a transition command acts on: the selection's,
+    /// else the cuts at the selection's ends, else the targeted tracks' cuts
+    /// nearest the playhead.
+    fn cuts(&self, sequence: &ShowSequence) -> Vec<u64> {
+        let cut = |clip: &&SequenceClip| {
+            !sequence.locked(clip.track) && sequence.clip_before(clip).is_some()
+        };
+        let ids = |clips: Vec<&SequenceClip>| clips.iter().map(|clip| clip.id).collect::<Vec<_>>();
+        let selection = self.group(sequence, &self.selection);
+        if !selection.is_empty() {
+            let selected = |clip: &SequenceClip| selection.contains(&clip.id);
+            let cuts = sequence.clips.iter().filter(cut);
+            let heads = ids(cuts.clone().filter(|clip| selected(clip)).collect());
+            if !heads.is_empty() {
+                return heads;
+            }
+            return ids(cuts
+                .filter(|clip| sequence.clip_before(clip).is_some_and(selected))
+                .collect());
+        }
+        [Some(self.target), self.audio_target]
+            .into_iter()
+            .flatten()
+            .filter_map(|track| {
+                sequence
+                    .clips
+                    .iter()
+                    .filter(|clip| clip.track == track)
+                    .filter(cut)
+                    .min_by_key(|clip| clip.start.abs_diff(self.frame))
+            })
+            .map(|clip| clip.id)
+            .collect()
     }
 
     /// Swap in a history snapshot. Track lock/mute and the name are not edits.
@@ -604,6 +720,9 @@ impl SessionEditor {
                             }
                             if let Some(frame) = after.frame {
                                 self.go(frame, sequence.fps);
+                            }
+                            if let Some(note) = after.note {
+                                self.status = note;
                             }
                         }
                     }
@@ -887,6 +1006,77 @@ impl SessionEditor {
                     "Select an unlocked clip; speed is 10% to 1000%, forward or reverse",
                 )?;
             }
+            Command::EaseTransition(curve) => {
+                for id in self.cuts(next) {
+                    if let Some(transition) = next
+                        .clips
+                        .iter_mut()
+                        .find(|clip| clip.id == id)
+                        .and_then(|clip| clip.transition.as_mut())
+                    {
+                        transition.curve = curve;
+                    }
+                }
+            }
+            Command::Transition(_) | Command::ToggleTransition => {
+                let cuts = self.cuts(next);
+                let present = |id: &u64| next.clip(*id).and_then(|clip| clip.transition).is_some();
+                let wanted = match command {
+                    Command::Transition(kind) => kind,
+                    _ if cuts.iter().any(present) => None,
+                    _ => Some(TransitionKind::Dissolve),
+                };
+                let mut result = Err("No cut here: a transition joins two clips that touch");
+                let length = self.source_length(next.rate());
+                for id in cuts {
+                    let Some(clip) = next.clip(id) else { continue };
+                    let Some(mut kind) = wanted else {
+                        if let Some(clip) = next.clips.iter_mut().find(|clip| clip.id == id) {
+                            clip.transition = None;
+                        }
+                        result = Ok(None);
+                        continue;
+                    };
+                    // Sound has no edge to wipe: it cross-fades.
+                    if is_audio(clip.track) && kind.overlaps() {
+                        kind = TransitionKind::Dissolve;
+                    }
+                    let asked = clip
+                        .transition
+                        .map_or(u64::from(next.fps), |transition| transition.duration);
+                    match next.set_transition(id, kind, asked, &length) {
+                        Ok(got) if got < asked && result.is_err() => {
+                            result = Ok(Some(format!(
+                                "{} · {got} frames, as much as the clips and their spare source allow",
+                                kind.label()
+                            )));
+                        }
+                        Ok(_) if result.is_err() => result = Ok(None),
+                        Err(error) if result.is_err() => result = Err(error),
+                        _ => {}
+                    }
+                }
+                after.note = result?;
+            }
+            Command::PasteLook => {
+                let copied = self
+                    .clipboard
+                    .iter()
+                    .find(|clip| !is_audio(clip.track))
+                    .ok_or("Copy a video clip first")?;
+                let mut changed = false;
+                for id in &selection {
+                    let Some(index) = next.clips.iter().position(|clip| clip.id == *id) else {
+                        continue;
+                    };
+                    let track = next.clips[index].track;
+                    if !is_audio(track) && !next.locked(track) {
+                        next.clips[index].look = copied.look.clone();
+                        changed = true;
+                    }
+                }
+                done(changed, "Select an unlocked video clip to give the look to")?;
+            }
             Command::RemoveTrack(track) => {
                 done(
                     next.remove_track(track),
@@ -966,6 +1156,8 @@ fn assemble_stop_motion(
             gain_cb: 0,
             fade_in: 0,
             fade_out: 0,
+            look: Default::default(),
+            transition: None,
             enabled: true,
         });
     }
@@ -1029,6 +1221,8 @@ fn source_clip(
         gain_cb: 0,
         fade_in: 0,
         fade_out: 0,
+        look: Default::default(),
+        transition: None,
         enabled: true,
     })
 }
@@ -1232,7 +1426,7 @@ pub(super) fn draw_workspace(
                 .auto_shrink([false, false])
                 .show(ui, |ui| draw_bin(ui, state, clips, actions));
         });
-    let monitors = (ui.available_height() * 0.46).clamp(220.0, 520.0);
+    let monitors = (ui.available_height() * 0.5).clamp(220.0, 560.0);
     egui::Panel::top("edit-monitors")
         .resizable(true)
         .default_size(monitors)
@@ -1420,6 +1614,7 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
     let seq = &mut state.sequence;
     let ed = &mut state.session_editor;
     ed.stills = pool.stills();
+    ed.lengths = pool.lengths();
     let fps = seq.fps;
     let seq_rate = seq.rate();
     ui.horizontal_wrapped(|ui| {
@@ -1439,6 +1634,7 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
             "Selecting or editing a clip carries the clips linked to it, such as its audio. Hold Alt while clicking or dragging to act on one clip only.",
         );
         ui.separator();
+        break_before(ui, 96.0);
         ui.add_enabled_ui(ed.can_edit(), |ui| {
             ui.menu_button("Add track", |ui| {
                 if ui
@@ -1458,6 +1654,7 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
             });
         });
         // Changing rate reinterprets frames; avoid silently retiming an existing edit.
+        break_before(ui, 116.0);
         ui.add_enabled_ui(seq.clips.is_empty() && !ed.playing, |ui| {
             egui::ComboBox::from_id_salt("sequence-fps")
                 .selected_text(rate_label(seq.fps, seq.fps_denominator))
@@ -1639,120 +1836,9 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
                     commands.push(Command::Unlink);
                 }
             });
-        } else if let Some(c) = next
-            .clips
-            .iter_mut()
-            .find(|c| ed.selection.first() == Some(&c.id))
-        {
-            let locked = seq.locked(c.track);
-            ui.add_enabled_ui(!locked, |ui| {
-                ui.group(|ui| {
-                    ui.strong(if locked {
-                        "CLIP INSPECTOR · track locked"
-                    } else {
-                        "CLIP INSPECTOR · frames"
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut c.enabled, "Enabled")
-                            .on_hover_text("Disabled clips keep their place but do not play");
-                        let partners = seq.linked(c.id).len() - 1;
-                        if partners > 0 {
-                            ui.weak(format!("Linked to {partners} clip(s)"));
-                            if ui
-                                .button("Unlink")
-                                .on_hover_text(
-                                    "Let this clip and its partners be edited separately",
-                                )
-                                .clicked()
-                            {
-                                commands.push(Command::Unlink);
-                            }
-                        }
-                        if is_audio(c.track)
-                            && pool
-                                .get(c.asset)
-                                .and_then(|asset| asset.movie.as_ref())
-                                .is_some_and(|movie| !movie.has_audio)
-                        {
-                            ui.colored_label(
-                                palette.warning,
-                                "No audio stream was detected in this source.",
-                            );
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut c.name).char_limit(128));
-                        ui.label("Start");
-                        ui.add(egui::DragValue::new(&mut c.start).range(0..=limit(fps)));
-                        ui.label("Duration");
-                        ui.add(egui::DragValue::new(&mut c.duration).range(1..=limit(fps)));
-                        ui.label("Source In");
-                        ui.add(egui::DragValue::new(&mut c.source_in).range(0..=limit(fps)));
-                        ui.weak(format!(
-                            "ends {} · source out {}",
-                            seq_rate.timecode(c.end()),
-                            seq_rate.timecode(c.source_end())
-                        ));
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        // A drag is one edit: commit when it ends, not per pixel.
-                        let current = c.speed.abs();
-                        let mut percent = ed
-                            .speed_edit
-                            .filter(|(id, _)| *id == c.id)
-                            .map_or(current, |(_, percent)| percent);
-                        ui.label("Speed");
-                        let field = ui
-                            .add(egui::DragValue::new(&mut percent).range(10..=1000).suffix("%"))
-                            .on_hover_text("Keeps the same source range: slower is longer, faster is shorter. A longer clip stops at the next clip. Linked clips change together.");
-                        if field.changed() {
-                            ed.speed_edit = Some((c.id, percent));
-                        }
-                        if (field.drag_stopped() || field.lost_focus())
-                            && let Some((_, percent)) = ed.speed_edit.take()
-                            && percent != current
-                        {
-                            commands.push(Command::SetSpeed(if c.speed < 0 { -percent } else { percent }));
-                        }
-                        for preset in [25, 50, 100, 200, 400] {
-                            if ui.small_button(format!("{preset}%")).clicked() && preset != current {
-                                commands.push(Command::SetSpeed(if c.speed < 0 { -preset } else { preset }));
-                            }
-                        }
-                        let mut reverse = c.speed < 0;
-                        if ui
-                            .checkbox(&mut reverse, "Reverse")
-                            .on_hover_text("Play the same source range backwards. Armed playback steps a reversed clip with seeks, because decks only run forward.")
-                            .changed()
-                        {
-                            commands.push(Command::SetSpeed(-c.speed));
-                        }
-                        ui.weak(format!("{} source frame(s)", c.source_used()));
-                    });
-                    if is_audio(c.track) {
-                        ui.horizontal_wrapped(|ui| {
-                            let mut decibels = f32::from(c.gain_cb) / 10.0;
-                            ui.label("Gain");
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut decibels)
-                                        .range(-60.0..=24.0)
-                                        .speed(0.1)
-                                        .suffix(" dB"),
-                                )
-                                .changed()
-                            {
-                                c.gain_cb = (decibels * 10.0).round() as i16;
-                            }
-                            ui.label("Fade in");
-                            ui.add(egui::DragValue::new(&mut c.fade_in).range(0..=c.duration));
-                            ui.label("Fade out");
-                            ui.add(egui::DragValue::new(&mut c.fade_out).range(0..=c.duration));
-                            ui.weak("frames · linear");
-                        });
-                    }
-                });
-            });
+        }
+        if !ed.selection.is_empty() && !ed.clip_tab {
+            ui.weak("Double-click a clip, or open the Clip tab above, for its picture, sound and transition.");
         }
         if !next.markers.is_empty() {
             egui::CollapsingHeader::new(format!("Markers ({})", next.markers.len()))
@@ -1807,7 +1893,8 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
                 });
         }
     });
-    ed.commit(seq, next);
+    let pointer_down = ui.input(|input| input.pointer.any_down());
+    ed.commit_inspector(seq, next, pointer_down);
     for command in commands.drain(..) {
         ed.run(seq, command);
     }
@@ -1823,6 +1910,7 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
                 "Marks: I / O mark In / Out · X mark clip · Alt+I / Alt+O / Alt+X clear · Shift+I / Shift+O go to In / Out · M add marker · Shift+M next marker · Cmd/Ctrl+Shift+M previous",
                 "Edit: , insert · . overwrite · Cmd/Ctrl+K add edit (Shift: all tracks) · Q / W ripple trim to playhead (Shift: leave the gap) · ; lift · ' extract · Delete lift clip · Shift+Delete ripple delete · Shift+E enable",
                 "Tracks and links: click a V or A header to target it · click → Deck to route a video track · Cmd/Ctrl+L link / unlink the selection · Alt-click or Alt-drag acts on one clip of a linked group · right-click an empty lane to remove its track",
+                "Picture: Cmd/Ctrl+D add or remove a dissolve at the selected clip's start, or at the cut nearest the playhead · Cmd/Ctrl+Alt+V give the selection the copied clip's look",
                 "Clipboard: Cmd/Ctrl+C / X / V · Cmd/Ctrl+Shift+V paste insert · Cmd/Ctrl+A select all · Cmd/Ctrl+Shift+A deselect · Alt+Left/Right nudge (Shift: five frames) · Alt+Up/Down move to the track above / below",
                 "View: = / − zoom · \\ fit sequence · Cmd/Ctrl+Z undo · Cmd/Ctrl+Shift+Z redo",
                 "Source monitor: click it, then Space, J / K / L, Left/Right, Home/End, I / O and Shift+I / Shift+O act on the source. Esc or a click on the timeline returns the keys.",
@@ -1832,6 +1920,282 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
             }
         });
     ui.weak("Audio clips play when Audio is on, forward at normal speed. Export movie… renders the sequence offline.");
+}
+
+/// The Clip tab beside the Program monitor: everything about the selected
+/// clip that is not dragged on the timeline.
+pub(super) fn draw_inspector(ui: &mut egui::Ui, state: &mut UiState) {
+    let palette = state.theme.palette();
+    let pool = &state.media_pool;
+    let seq = &mut state.sequence;
+    let ed = &mut state.session_editor;
+    ed.stills = pool.stills();
+    ed.lengths = pool.lengths();
+    let fps = seq.fps;
+    let seq_rate = seq.rate();
+    let mut commands = Vec::new();
+    let mut next = seq.clone();
+    if !ed.can_edit() {
+        ui.weak(NOT_EDITABLE);
+    }
+    ui.add_enabled_ui(ed.can_edit(), |ui| {
+        // One clip, or a linked group: its picture first, its sound a click away.
+        let group = inspected_group(seq, &ed.selection);
+        let shown = ed
+            .inspect
+            .filter(|id| group.contains(id))
+            .or(group.first().copied());
+        if group.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                for id in &group {
+                    if let Some(clip) = seq.clip(*id) {
+                        let label = format!("{} · {}", track_label(clip.track), clip.name);
+                        if ui
+                            .selectable_label(shown == Some(*id), label)
+                            .on_hover_text("Linked clips. Alt-click one on the timeline to select it alone and set its timing.")
+                            .clicked()
+                        {
+                            ed.inspect = Some(*id);
+                        }
+                    }
+                }
+            });
+        }
+        if shown.is_none() {
+            ui.weak(if ed.selection.is_empty() {
+                "Select a clip on the timeline."
+            } else {
+                "Select one clip, or one linked pair."
+            });
+        }
+        let mut transition_length = None;
+        if let Some(c) = next.clips.iter_mut().find(|c| shown == Some(c.id)) {
+            let locked = seq.locked(c.track);
+            ui.add_enabled_ui(!locked, |ui| {
+                ui.vertical(|ui| {
+                    if locked {
+                        ui.colored_label(palette.warning, "The track is locked");
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut c.enabled, "Enabled")
+                            .on_hover_text("Disabled clips keep their place but do not play");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut c.name)
+                                .char_limit(128)
+                                .desired_width(200.0),
+                        )
+                        .on_hover_text("Clip name");
+                        if is_audio(c.track)
+                            && pool
+                                .get(c.asset)
+                                .and_then(|asset| asset.movie.as_ref())
+                                .is_some_and(|movie| !movie.has_audio)
+                        {
+                            ui.colored_label(
+                                palette.warning,
+                                "No audio stream was detected in this source.",
+                            );
+                        }
+                    });
+                    // Typing a time for one clip of a linked pair would slide it
+                    // off its partner; Alt-click selects one alone.
+                    if group.len() == 1 {
+                        ui.horizontal_wrapped(|ui| {
+                        ui.label("Start");
+                        ui.add(egui::DragValue::new(&mut c.start).range(0..=limit(fps)));
+                        ui.label("Duration");
+                        ui.add(egui::DragValue::new(&mut c.duration).range(1..=limit(fps)));
+                        ui.label("Source In");
+                        ui.add(egui::DragValue::new(&mut c.source_in).range(0..=limit(fps)));
+                        ui.weak(format!(
+                            "ends {} · source out {}",
+                            seq_rate.timecode(c.end()),
+                            seq_rate.timecode(c.source_end())
+                        ));
+                    });
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        // A drag is one edit: commit when it ends, not per pixel.
+                        let current = c.speed.abs();
+                        let mut percent = ed
+                            .speed_edit
+                            .filter(|(id, _)| *id == c.id)
+                            .map_or(current, |(_, percent)| percent);
+                        ui.label("Speed");
+                        let field = ui
+                            .add(egui::DragValue::new(&mut percent).range(10..=1000).suffix("%"))
+                            .on_hover_text("Keeps the same source range: slower is longer, faster is shorter. A longer clip stops at the next clip. Linked clips change together.");
+                        if field.changed() {
+                            ed.speed_edit = Some((c.id, percent));
+                        }
+                        if (field.drag_stopped() || field.lost_focus())
+                            && let Some((_, percent)) = ed.speed_edit.take()
+                            && percent != current
+                        {
+                            commands.push(Command::SetSpeed(if c.speed < 0 { -percent } else { percent }));
+                        }
+                        for preset in [25, 50, 100, 200, 400] {
+                            if ui.small_button(format!("{preset}%")).clicked() && preset != current {
+                                commands.push(Command::SetSpeed(if c.speed < 0 { -preset } else { preset }));
+                            }
+                        }
+                        let mut reverse = c.speed < 0;
+                        if ui
+                            .checkbox(&mut reverse, "Reverse")
+                            .on_hover_text("Play the same source range backwards. Armed playback steps a reversed clip with seeks, because decks only run forward.")
+                            .changed()
+                        {
+                            commands.push(Command::SetSpeed(-c.speed));
+                        }
+                        ui.weak(format!("{} source frame(s)", c.source_used()));
+                    });
+                    if is_audio(c.track) {
+                        ui.horizontal_wrapped(|ui| {
+                            let mut decibels = f32::from(c.gain_cb) / 10.0;
+                            ui.label("Gain");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut decibels)
+                                        .range(-60.0..=24.0)
+                                        .speed(0.1)
+                                        .suffix(" dB"),
+                                )
+                                .changed()
+                            {
+                                c.gain_cb = (decibels * 10.0).round() as i16;
+                            }
+                        });
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let (joined_in, joined_out) = (
+                            seq.transition_into(c).is_some(),
+                            seq.transition_out_of(c).is_some(),
+                        );
+                        for (label, length, joined) in [
+                            ("Fade in", &mut c.fade_in, joined_in),
+                            ("Fade out", &mut c.fade_out, joined_out),
+                        ] {
+                            ui.label(label);
+                            ui.add_enabled(
+                                !joined,
+                                egui::DragValue::new(length).range(0..=c.duration).suffix(" fr"),
+                            )
+                            .on_hover_text("Frames")
+                            .on_disabled_hover_text("The transition at this end takes the place of a fade");
+                        }
+                        ui.separator();
+                        transition_length =
+                            draw_transition_controls(ui, seq, c, &mut commands);
+                    });
+                    if !is_audio(c.track)
+                        && let Some(frame) =
+                            super::clip_look::draw(ui, c, ed.frame, &mut ed.look, palette)
+                    {
+                        ed.go(frame, fps);
+                    }
+                });
+            });
+        }
+        // The sound of a linked pair crosses for as long as its picture.
+        if let Some(duration) = transition_length {
+            for clip in next.clips.iter_mut().filter(|clip| group.contains(&clip.id)) {
+                if let Some(transition) = &mut clip.transition {
+                    transition.duration = duration;
+                }
+            }
+        }
+    });
+    let pointer_down = ui.input(|input| input.pointer.any_down());
+    ed.commit_inspector(seq, next, pointer_down);
+    for command in commands {
+        ed.run(seq, command);
+    }
+}
+
+/// The clips the inspector can show for a selection: a single clip, or every
+/// clip of one linked group, picture first.
+fn inspected_group(sequence: &ShowSequence, selection: &[u64]) -> Vec<u64> {
+    let Some(first) = selection.first() else {
+        return Vec::new();
+    };
+    let linked = sequence.linked(*first);
+    if selection.len() > 1 && !selection.iter().all(|id| linked.contains(id)) {
+        return Vec::new();
+    }
+    let mut group = selection.to_vec();
+    group.sort_by_key(|id| sequence.clip(*id).map(|clip| clip.track));
+    group
+}
+
+/// The transition into the inspected clip. Returns a length being set.
+fn draw_transition_controls(
+    ui: &mut egui::Ui,
+    sequence: &ShowSequence,
+    clip: &SequenceClip,
+    commands: &mut Vec<Command>,
+) -> Option<u64> {
+    let audio = is_audio(clip.track);
+    let label = |kind: TransitionKind| {
+        if audio && kind.overlaps() {
+            "Cross-fade"
+        } else {
+            kind.label()
+        }
+    };
+    ui.label("Transition in");
+    if clip.transition.is_none() && sequence.clip_before(clip).is_none() {
+        ui.weak("needs a clip that ends where this one starts");
+        return None;
+    }
+    egui::ComboBox::from_id_salt("clip-transition")
+        .width(96.0)
+        .selected_text(clip.transition.map_or("Cut", |transition| label(transition.kind)))
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(clip.transition.is_none(), "Cut").clicked() {
+                commands.push(Command::Transition(None));
+            }
+            for kind in TransitionKind::ALL {
+                if audio && !matches!(kind, TransitionKind::Dissolve | TransitionKind::Dip) {
+                    continue;
+                }
+                let current = clip.transition.is_some_and(|transition| transition.kind == kind);
+                if ui.selectable_label(current, label(kind)).clicked() && !current {
+                    commands.push(Command::Transition(Some(kind)));
+                }
+            }
+        })
+        .response
+        .on_hover_text("How the clip before this one gives way to it, centred on the cut (Cmd/Ctrl+D). All but Dip show both clips at once and need spare source on each side of the cut. Live, a program up to 1440p can run two at once and a larger one a single one; further decks cut.");
+    let transition = clip.transition?;
+    let mut duration = transition.duration;
+    let changed = ui
+        .add(
+            egui::DragValue::new(&mut duration)
+                .range(virtual_core::sequence_look::MIN_TRANSITION..=limit(sequence.fps))
+                .suffix(" fr"),
+        )
+        .on_hover_text("Length in frames, limited by the clips and the source beyond the cut")
+        .changed();
+    if !audio {
+        egui::ComboBox::from_id_salt("clip-transition-ease")
+            .width(74.0)
+            .selected_text(transition.curve.label())
+            .show_ui(ui, |ui| {
+                for curve in [
+                    CurveType::Linear,
+                    CurveType::Smooth,
+                    CurveType::Exponential,
+                ] {
+                    let current = transition.curve == curve;
+                    if ui.selectable_label(current, curve.label()).clicked() && !current {
+                        commands.push(Command::EaseTransition(curve));
+                    }
+                }
+            })
+            .response
+            .on_hover_text("How the picture moves through the transition. Smooth starts and lands gently; Exponential starts slowly and arrives fast. Sound always cross-fades evenly.");
+    }
+    changed.then_some(duration)
 }
 
 fn draw_tracks(
@@ -2211,6 +2575,9 @@ fn draw_tracks(
                                 egui::StrokeKind::Inside,
                             );
                         }
+                        super::clip_look::paint_on_tile(
+                            &painter, tile, visible, &view, clip, palette, live,
+                        );
                         let mut name = if clip.link != 0 {
                             format!("{} ⛓", clip.name)
                         } else {
@@ -2222,6 +2589,9 @@ fn draw_tracks(
                                 if clip.reversed() { "◀ " } else { "" },
                                 clip.speed.abs()
                             );
+                        }
+                        if !clip.look.is_empty() {
+                            name.push_str(" · fx");
                         }
                         let label = match (clip.enabled, problem) {
                             (false, _) => format!("{name} · disabled"),
@@ -2309,6 +2679,11 @@ fn draw_tracks(
                             .map(|other| other.id)
                             .collect()
                     };
+                    if hit.double_clicked() && ed.tool != TimelineTool::Razor {
+                        ed.clip_tab = true;
+                        ed.clip_tab_source = pool.selected;
+                        ed.inspect = Some(clip.id);
+                    }
                     if hit.clicked() && ed.tool == TimelineTool::TrackSelect {
                         let ids = forward(&view);
                         ed.selection = if linked { view.with_links(&ids) } else { ids };
@@ -2396,9 +2771,18 @@ fn draw_tracks(
                                 if clip.enabled { "Disable" } else { "Enable" },
                                 Command::ToggleEnabled,
                             ),
+                            (
+                                if clip.transition.is_some() {
+                                    "Remove transition"
+                                } else {
+                                    "Add dissolve"
+                                },
+                                Command::ToggleTransition,
+                            ),
                             ("Mark clip", Command::MarkClip),
                             ("Copy", Command::Copy),
                             ("Cut", Command::Cut),
+                            ("Paste look", Command::PasteLook),
                             ("Delete", Command::Delete),
                             ("Ripple delete", Command::RippleDelete),
                             ("Link", Command::Link),
@@ -2410,6 +2794,26 @@ fn draw_tracks(
                             }
                         }
                     });
+                }
+                // Above both clips, whichever of them was drawn last.
+                for transition in view
+                    .clips
+                    .iter()
+                    .filter_map(|clip| view.transition_into(clip))
+                {
+                    let band = egui::Rect::from_min_max(
+                        egui::pos2(x_of(transition.start), lane_top(transition.to.track) + 4.0),
+                        egui::pos2(x_of(transition.end), lane_top(transition.to.track) + ROW - 4.0),
+                    );
+                    if band.intersects(visible) {
+                        super::clip_look::paint_transition(
+                            &painter,
+                            band,
+                            x_of(transition.cut),
+                            &transition,
+                            palette,
+                        );
+                    }
                 }
                 for marker in &view.markers {
                     let x = x_of(marker.frame);
@@ -2917,6 +3321,7 @@ impl UiState {
             return false;
         }
         self.session_editor.stills = self.media_pool.stills();
+        self.session_editor.lengths = self.media_pool.lengths();
         // A focused Source monitor takes transport and marking keys first.
         if self.source_key(code, modifiers) {
             return true;
@@ -3076,6 +3481,8 @@ impl UiState {
                     Command::Link
                 },
             ),
+            KeyCode::KeyD if command && !alt && !shift => Some(Command::ToggleTransition),
+            KeyCode::KeyV if command && alt && !ed.clipboard.is_empty() => Some(Command::PasteLook),
             KeyCode::KeyK if command && !alt => Some(if shift {
                 Command::SplitAll
             } else {
@@ -3468,6 +3875,8 @@ mod tests {
             gain_cb: 0,
             fade_in: 0,
             fade_out: 0,
+            look: Default::default(),
+            transition: None,
             enabled: true,
         }
     }
@@ -3726,6 +4135,7 @@ mod tests {
             let state = &mut self.state;
             let _ = self.ctx.run_ui(input, |ui| {
                 draw(ui, state, &mut Vec::new());
+                draw_inspector(ui, state);
             });
         }
 
@@ -4852,6 +5262,146 @@ mod tests {
         // Drawing never mutates marks or the pool on its own.
         assert_eq!(state.media_pool.assets().len(), 3);
         assert_eq!(state.media_pool.get(1).unwrap().range(), (0.0, Some(4.0)));
+    }
+
+    #[test]
+    fn transitions_come_from_one_key_fit_the_source_and_go_when_the_cut_does() {
+        const COMMAND: ModifiersState = ModifiersState::SUPER;
+        let mut state = session(vec![shot(1, 0, 20), shot(2, 30, 20)]);
+        state.sequence.clips[1].asset = 2;
+        // The nearest cut to the playhead, a second long by default, limited
+        // by the clips.
+        state.session_editor.frame = 25;
+        assert!(state.session_key(KeyCode::KeyD, COMMAND));
+        let transition = |state: &UiState| state.sequence.clip(2).unwrap().transition;
+        assert_eq!(transition(&state).unwrap().duration, 30);
+        assert_eq!(transition(&state).unwrap().kind, TransitionKind::Dissolve);
+        // The same key takes it away; undo and redo walk both steps.
+        assert!(state.session_key(KeyCode::KeyD, COMMAND));
+        assert_eq!(transition(&state), None);
+        assert!(state.session_key(KeyCode::KeyZ, COMMAND));
+        assert!(transition(&state).is_some());
+        // Selecting the outgoing clip reaches the cut at its end.
+        state.session_editor.selection = vec![1];
+        let run = |state: &mut UiState, command| {
+            state.session_editor.run(&mut state.sequence, command);
+        };
+        run(
+            &mut state,
+            Command::Transition(Some(TransitionKind::WipeLeft)),
+        );
+        assert_eq!(transition(&state).unwrap().kind, TransitionKind::WipeLeft);
+        run(&mut state, Command::Transition(None));
+        // Short sources shorten it and say so: five frames after the cut.
+        state.session_editor.lengths = [(1, 55.0 / 30.0), (2, 10.0)].into();
+        run(
+            &mut state,
+            Command::Transition(Some(TransitionKind::Dissolve)),
+        );
+        assert_eq!(transition(&state).unwrap().duration, 10);
+        assert!(
+            state.session_editor.status.contains("10 frames"),
+            "{}",
+            state.session_editor.status
+        );
+        // Moving a clip off the cut removes it, says so, and undo restores it.
+        state.session_editor.selection = vec![2];
+        run(&mut state, Command::Nudge(5));
+        assert_eq!(transition(&state), None);
+        assert!(state.session_editor.status.contains("removed"));
+        run(&mut state, Command::Undo);
+        assert_eq!(transition(&state).unwrap().duration, 10);
+        // No spare source at all is refused with a way out.
+        run(&mut state, Command::Transition(None));
+        state.session_editor.lengths.insert(1, 50.0 / 30.0);
+        let steps = state.session_editor.undo.len();
+        run(&mut state, Command::ToggleTransition);
+        assert!(state.session_editor.status.contains("use Dip"));
+        assert_eq!(state.session_editor.undo.len(), steps);
+        run(&mut state, Command::Transition(Some(TransitionKind::Dip)));
+        assert_eq!(transition(&state).unwrap().kind, TransitionKind::Dip);
+    }
+
+    #[test]
+    fn linked_sound_cross_fades_with_its_picture_and_shares_the_inspector() {
+        let mut rig = linked_pair();
+        let picture = rig.state.sequence.clips[0].clone();
+        let sound = rig.state.sequence.clips[1].clone();
+        // A second pair right after the first.
+        for (id, clip) in [(11, &picture), (12, &sound)] {
+            rig.state.sequence.clips.push(SequenceClip {
+                id,
+                start: clip.end(),
+                source_in: clip.source_in + 40,
+                link: 9,
+                ..clip.clone()
+            });
+        }
+        for clip in &mut rig.state.sequence.clips {
+            clip.source_in += 40;
+        }
+        rig.state.session_editor.lengths.clear();
+        let id = |state: &UiState, clip| state.sequence.clip(clip).unwrap().transition;
+        rig.state.session_editor.selection = vec![11, 12];
+        rig.state.session_editor.run(
+            &mut rig.state.sequence,
+            Command::Transition(Some(TransitionKind::WipeUp)),
+        );
+        assert_eq!(id(&rig.state, 11).unwrap().kind, TransitionKind::WipeUp);
+        assert_eq!(id(&rig.state, 12).unwrap().kind, TransitionKind::Dissolve);
+        // Clicking either clip selects the pair, and the inspector shows its
+        // picture first; an unrelated selection shows none.
+        let group = inspected_group(&rig.state.sequence, &[12, 11]);
+        assert_eq!(group, vec![11, 12]);
+        assert!(inspected_group(&rig.state.sequence, &[11, picture.id]).is_empty());
+        rig.frame();
+        rig.state.session_editor.inspect = Some(12);
+        rig.frame();
+        assert!(rig.state.sequence.validate().is_ok());
+    }
+
+    #[test]
+    fn an_inspector_drag_is_one_undo_step_and_a_look_can_be_pasted() {
+        use virtual_core::sequence_look::LookParam;
+        let mut state = session(vec![shot(1, 0, 20), shot(2, 60, 20)]);
+        let before = state.sequence.clone();
+        // Ten frames of one press on a slider.
+        for step in 1..=10 {
+            let mut next = state.sequence.clone();
+            next.clips[0]
+                .look
+                .set(LookParam::Opacity, 0, 1.0 - step as f32 / 20.0);
+            state
+                .session_editor
+                .commit_inspector(&mut state.sequence, next, true);
+        }
+        let same = state.sequence.clone();
+        state
+            .session_editor
+            .commit_inspector(&mut state.sequence, same, false);
+        assert_eq!(state.session_editor.undo.len(), 1);
+        // A second press is a second step.
+        let mut next = state.sequence.clone();
+        next.clips[0].look.set_animated(LookParam::Scale, 3, true);
+        state
+            .session_editor
+            .commit_inspector(&mut state.sequence, next, true);
+        assert_eq!(state.session_editor.undo.len(), 2);
+        // Copy the clip, then give its look to the other one.
+        let run = |state: &mut UiState, command| {
+            state.session_editor.run(&mut state.sequence, command);
+        };
+        state.session_editor.selection = vec![1];
+        run(&mut state, Command::Copy);
+        state.session_editor.selection = vec![2];
+        run(&mut state, Command::PasteLook);
+        let look = |state: &UiState, id| state.sequence.clip(id).unwrap().look.clone();
+        assert_eq!(look(&state, 2), look(&state, 1));
+        assert_eq!(state.sequence.clip(2).unwrap().start, 60, "only the look");
+        for _ in 0..3 {
+            run(&mut state, Command::Undo);
+        }
+        assert_eq!(state.sequence, before);
     }
 
     #[test]

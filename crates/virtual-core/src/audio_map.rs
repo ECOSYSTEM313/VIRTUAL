@@ -63,7 +63,9 @@ impl AudioMapMode {
             | ControlTarget::DeckLayerUp(_)
             | ControlTarget::DeckLayerDown(_)
             | ControlTarget::LayerReset
-            | ControlTarget::UiButton(_) => Self::Trigger,
+            | ControlTarget::UiButton(_)
+            | ControlTarget::Cue(_)
+            | ControlTarget::SnapshotRecall(_) => Self::Trigger,
             ControlTarget::MasterBlackout
             | ControlTarget::MasterFreeze
             | ControlTarget::DeckMute(_)
@@ -71,7 +73,8 @@ impl AudioMapMode {
             | ControlTarget::DeckPlay(_)
             | ControlTarget::DeckFreeze(_)
             | ControlTarget::GeneratorParameter {
-                parameter: 43 | 44, ..
+                parameter: 43 | 44 | 51,
+                ..
             } => Self::Gate,
             _ => Self::Continuous,
         }

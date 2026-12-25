@@ -463,6 +463,12 @@ pub(crate) fn map_message(message: &OscMessage) -> Option<OscAction> {
                 let key = u64::from_str_radix(key, 16).ok()?;
                 return control(ControlTarget::UiButton(key), 1.0);
             }
+            if let Some(control) = route
+                .strip_prefix("/cue/")
+                .and_then(virtual_core::cue::CueControl::from_id)
+            {
+                return trigger(ControlTarget::Cue(control), value);
+            }
             map_indexed_route(route, value)
         }
     }
@@ -487,6 +493,10 @@ pub(crate) fn feedback_for_control(update: ControlUpdate) -> Option<(String, f32
         ControlTarget::DeckLayerDown(deck) => format!("{OSC_ROOT}/deck/{}/layer/down", deck + 1),
         ControlTarget::LayerReset => osc_address("/layers/reset"),
         ControlTarget::UiButton(key) => format!("{OSC_ROOT}/button/{key:016x}"),
+        ControlTarget::Cue(control) => format!("{OSC_ROOT}/cue/{}", control.id()),
+        ControlTarget::SnapshotRecall(index) => {
+            format!("{OSC_ROOT}/snapshot/{}/recall", index + 1)
+        }
         ControlTarget::ClipLaunch { deck, slot } => {
             format!("{OSC_ROOT}/deck/{}/clip/{}/launch", deck + 1, slot + 1)
         }
@@ -511,6 +521,10 @@ fn map_indexed_route(route: &str, value: Option<&OscArgument>) -> Option<OscActi
     let parts: Vec<_> = route.trim_matches('/').split('/').collect();
     if let ["scene", slot, "launch"] = parts.as_slice() {
         return trigger(ControlTarget::SceneLaunch(one_based_index(slot, 8)?), value);
+    }
+    if let ["snapshot", index, "recall"] = parts.as_slice() {
+        let index = one_based_index(index, virtual_core::MAPPED_SNAPSHOTS)?;
+        return trigger(ControlTarget::SnapshotRecall(index), value);
     }
     let ["deck", deck, tail @ ..] = parts.as_slice() else {
         return None;

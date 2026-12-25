@@ -5,6 +5,10 @@ use std::time::Instant;
 use virtual_media::{DeckId, DeckState, EndMode};
 use virtual_session::{CommandOperation, CommandOrigin};
 
+/// A timeline export's outcome: the file, and what other applications ignore.
+pub(crate) type TimelineExport =
+    std::sync::mpsc::Receiver<Result<(PathBuf, Option<String>), String>>;
+
 /// The deck action for one timeline frame. Kept separate from GPU and decoder
 /// ownership so discontinuities can be checked without a window or output.
 #[derive(Debug, PartialEq, Eq)]
@@ -160,6 +164,14 @@ fn sync_ownership(
 }
 
 impl State {
+    /// Give the decks back at once, with the operator's own mutes.
+    pub(crate) fn release_timeline(&mut self) {
+        let editor = &mut self.ui.session_editor;
+        editor.armed = false;
+        editor.playing = false;
+        sync_ownership(editor, &mut self.ui.bypassed, &mut self.transports);
+    }
+
     pub(crate) fn process_sequence(&mut self, now: Instant) {
         let editor = &mut self.ui.session_editor;
         // The exact rate: 29.97 advances 0.1% slower than its timecode base.
@@ -284,6 +296,9 @@ impl State {
                         ),
                     },
                 );
+                if self.ui.sequence.transition_at(clip.track, frame).is_none() {
+                    self.master_effect_processor.reset_history();
+                }
                 self.launch_pool_movie(deck, movie, position, source_in, source_end);
                 self.ui.session_editor.loaded[i] = Some(clip.asset);
             }
@@ -558,7 +573,7 @@ impl State {
         std::thread::spawn(move || {
             let result = virtual_media::validate_sequence_sources(&sequence, &sources)
                 .and_then(|()| virtual_io::export_sequence_otio(&path, &sequence, &sources))
-                .map(|()| path);
+                .map(|()| (path, virtual_io::otio_omissions(&sequence)));
             let _ = tx.send(result.map_err(|e| e.to_string()));
         });
         self.sequence_export = Some(rx);
@@ -570,7 +585,11 @@ impl State {
             match receiver.try_recv() {
                 Ok(result) => {
                     self.ui.session_editor.status = match result {
-                        Ok(path) => format!("Timeline exported: {}", path.display()),
+                        Ok((path, None)) => format!("Timeline exported: {}", path.display()),
+                        Ok((path, Some(omitted))) => format!(
+                            "Timeline exported: {} · other applications will not show {omitted}",
+                            path.display()
+                        ),
                         Err(error) => format!("Timeline export failed: {error}"),
                     };
                     self.sequence_export = None;
@@ -765,6 +784,8 @@ mod tests {
             gain_cb: 0,
             fade_in: 0,
             fade_out: 0,
+            look: Default::default(),
+            transition: None,
             enabled: true,
         }
     }

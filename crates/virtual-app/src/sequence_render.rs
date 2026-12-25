@@ -17,12 +17,13 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use virtual_core::sequence::{ShowSequence, track_label};
+use virtual_core::sequence::{SequenceClip, ShowSequence, track_label};
 use virtual_core::sequence_audio::{MIX_CHANNELS, SequenceMixer, frame_to_sample, limit};
+use virtual_core::sequence_look::Transition;
 use virtual_media::{
     FileAudioSources, MovieMetadata, MoviePreset, MovieWriter, SourceFrameReader, VideoFramePayload,
 };
-use virtual_render::{DeckPackageSlot, FourDeckCompositor, MixerParams};
+use virtual_render::{DeckCrossing, DeckPackageSlot, FourDeckCompositor, MixerParams};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// Sample rate of exported movie audio.
@@ -62,16 +63,29 @@ pub(crate) struct RenderScene {
 }
 
 impl RenderScene {
-    /// The clip a deck shows at a frame and the source time to show, or why
-    /// that clip cannot be rendered.
-    fn source(
-        &self,
-        deck: u8,
-        frame: u64,
-    ) -> Result<Option<(u64, &PathBuf, &MovieMetadata, virtual_core::MediaTime)>, String> {
+    /// What a deck shows at a frame: nothing, one clip, or the two clips of
+    /// a transition.
+    fn shots(&self, deck: u8, frame: u64) -> Result<Shots<'_>, String> {
         let Some(clip) = self.sequence.playable_on_deck(deck, frame) else {
-            return Ok(None);
+            return Ok(Shots::None);
         };
+        match self
+            .sequence
+            .transition_at(clip.track, frame)
+            .filter(|transition| transition.kind.overlaps())
+        {
+            None => Ok(Shots::One(self.shot(clip, frame)?)),
+            Some(transition) => Ok(Shots::Two {
+                from: self.shot(transition.from, frame)?,
+                to: self.shot(transition.to, frame)?,
+                transition,
+            }),
+        }
+    }
+
+    /// The source frame a clip shows, or why it cannot be rendered. The frame
+    /// may lie past either end of the clip, inside a transition.
+    fn shot<'a>(&'a self, clip: &'a SequenceClip, frame: u64) -> Result<Shot<'a>, String> {
         let fail = |reason: &str| format!("{} · {}: {reason}", track_label(clip.track), clip.name);
         let (path, movie) = self
             .media
@@ -91,7 +105,9 @@ impl RenderScene {
         let source = if virtual_media::is_single_image(movie) {
             0
         } else {
-            let source = clip.source_at(frame - clip.start);
+            let source = clip
+                .source_frame(frame as i64 - clip.start as i64)
+                .ok_or_else(|| fail("the transition needs source from before the file starts"))?;
             if movie
                 .duration
                 .is_some_and(|length| rate.seconds(source) > length.as_seconds() + 1e-6)
@@ -103,7 +119,12 @@ impl RenderScene {
         let time = rate
             .time(source)
             .map_err(|error| fail(&error.to_string()))?;
-        Ok(Some((clip.asset, path, movie, time)))
+        Ok(Shot {
+            clip,
+            path,
+            movie,
+            time,
+        })
     }
 
     /// The first clip in a frame range that cannot be rendered, if any.
@@ -118,19 +139,49 @@ impl RenderScene {
             {
                 continue;
             }
-            // The clip's first and last frames in range, where it is on top.
-            for frame in [clip.start.max(from), clip.end().min(to) - 1] {
+            // The clip's first and last frames in range, where it is on top,
+            // and the ends of its transition, which reach furthest into the
+            // source of both clips.
+            let ends = self
+                .sequence
+                .transition_into(clip)
+                .map(|transition| [transition.start, transition.end - 1])
+                .into_iter()
+                .flatten()
+                .filter(|frame| (from..to).contains(frame));
+            for frame in [clip.start.max(from), clip.end().min(to) - 1]
+                .into_iter()
+                .chain(ends)
+            {
                 if self
                     .sequence
                     .playable_on_deck(deck, frame)
-                    .is_some_and(|shown| shown.id == clip.id)
+                    .is_some_and(|shown| shown.track == clip.track)
                 {
-                    self.source(deck, frame)?;
+                    self.shots(deck, frame)?;
                 }
             }
         }
         Ok(())
     }
+}
+
+/// One clip's picture at one frame.
+struct Shot<'a> {
+    clip: &'a SequenceClip,
+    path: &'a PathBuf,
+    movie: &'a MovieMetadata,
+    time: virtual_core::MediaTime,
+}
+
+enum Shots<'a> {
+    None,
+    One(Shot<'a>),
+    Two {
+        from: Shot<'a>,
+        to: Shot<'a>,
+        transition: Transition<'a>,
+    },
 }
 
 /// A compositor on a private GPU device with a readback target.
@@ -142,9 +193,10 @@ pub(crate) struct SequenceRenderer {
     readback: wgpu::Buffer,
     extent: [u32; 2],
     padded_row: u32,
-    readers: [SourceFrameReader; 4],
-    /// What each deck's texture holds: asset and frame timestamp.
-    shown: [Option<(u64, virtual_core::MediaTime)>; 4],
+    /// Two per deck: a transition reads both of its clips.
+    readers: [[SourceFrameReader; 2]; 4],
+    /// What each reader's texture holds: asset and frame timestamp.
+    shown: [[Option<(u64, virtual_core::MediaTime)>; 2]; 4],
     pixels: Vec<u8>,
 }
 
@@ -199,7 +251,7 @@ impl SequenceRenderer {
             extent,
             padded_row,
             readers: Default::default(),
-            shown: [None; 4],
+            shown: Default::default(),
             pixels: vec![0; (width * height * 4) as usize],
         })
     }
@@ -240,39 +292,88 @@ impl SequenceRenderer {
         params.time_seconds = scene.sequence.rate().seconds(frame) as f32;
         params.output_aspect = width as f32 / height as f32;
         params.blackout = false;
+        let mut crossings = Vec::new();
         for deck in 0..4 {
-            match scene.source(deck as u8, frame)? {
-                None => params.bypassed[deck] = true,
-                Some((asset, path, movie, time)) => {
-                    let seek = movie.keyframes.nearest_preceding(time).unwrap_or(time);
-                    let decoded = self.readers[deck]
-                        .frame_at(path, time, seek)
-                        .map_err(|error| format!("{}: {error}", path.display()))?;
-                    if self.shown[deck] != Some((asset, decoded.pts)) {
-                        self.compositor
-                            .upload(
-                                &self.device,
-                                &self.queue,
-                                deck,
-                                &VideoFramePayload::Rgba8(decoded.pixels.clone()),
-                            )
-                            .map_err(|error| format!("{}: {error}", path.display()))?;
-                        self.shown[deck] = Some((asset, decoded.pts));
-                    }
-                    params.bypassed[deck] = false;
+            params.bypassed[deck] = false;
+            match scene.shots(deck as u8, frame)? {
+                Shots::None => params.bypassed[deck] = true,
+                Shots::One(shot) => {
+                    self.place(deck, 0, &shot)?;
+                    crate::sequence_look::apply(
+                        &mut params,
+                        deck,
+                        &scene.sequence,
+                        shot.clip,
+                        frame,
+                    );
+                }
+                Shots::Two {
+                    from,
+                    to,
+                    transition,
+                } => {
+                    self.place(deck, 0, &from)?;
+                    self.place(deck, 1, &to)?;
+                    crossings.push(crate::sequence_look::crossing(
+                        &params,
+                        deck,
+                        &scene.sequence,
+                        &transition,
+                        frame,
+                        [0, 1],
+                    ));
                 }
             }
         }
+        self.compose(params, &scene.look.packages, &crossings)?;
+        Ok(&self.pixels)
+    }
+
+    /// Put a clip's source frame in one of a deck's pictures.
+    fn place(&mut self, deck: usize, picture: usize, shot: &Shot<'_>) -> Result<(), String> {
+        let Shot {
+            clip,
+            path,
+            movie,
+            time,
+        } = *shot;
+        let seek = movie.keyframes.nearest_preceding(time).unwrap_or(time);
+        let decoded = self.readers[deck][picture]
+            .frame_at(path, time, seek)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        if self.shown[deck][picture] != Some((clip.asset, decoded.pts)) {
+            self.compositor
+                .upload_picture(
+                    &self.device,
+                    &self.queue,
+                    deck,
+                    picture,
+                    &VideoFramePayload::Rgba8(decoded.pixels.clone()),
+                )
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            self.shown[deck][picture] = Some((clip.asset, decoded.pts));
+        }
+        Ok(())
+    }
+
+    /// Draw the decks as they stand and read the picture back into `pixels`.
+    fn compose(
+        &mut self,
+        params: MixerParams,
+        packages: &[DeckPackageSlot; 4],
+        crossings: &[DeckCrossing],
+    ) -> Result<(), String> {
+        let [width, height] = self.extent;
         let view = self.target.create_view(&Default::default());
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.compositor.draw_with_deck_packages(
+        self.compositor.draw_crossings(
             &self.device,
             &self.queue,
-            &mut encoder,
             &view,
             params,
-            &scene.look.packages,
+            packages,
+            crossings,
         );
+        let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.target,
@@ -320,7 +421,7 @@ impl SequenceRenderer {
             }
         }
         self.readback.unmap();
-        Ok(&self.pixels)
+        Ok(())
     }
 }
 
@@ -384,7 +485,8 @@ impl MovieJob {
 }
 
 /// Render and encode a frame range with its audio. One frame at a time: at
-/// most one decoded frame per deck and one rendered frame are in memory.
+/// most two decoded frames per deck (in a transition) and one rendered frame
+/// are in memory.
 pub(crate) fn export_movie(
     request: &MovieRequest,
     progress: &AtomicU64,
@@ -768,8 +870,10 @@ impl crate::State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use virtual_core::CurveType;
     use virtual_core::MediaTime;
-    use virtual_core::sequence::{AUDIO_TRACK_BASE, SequenceClip};
+    use virtual_core::sequence::AUDIO_TRACK_BASE;
+    use virtual_core::sequence_look::{ClipTransition, LookParam, TransitionKind};
 
     const EXTENT: [u32; 2] = [64, 48];
 
@@ -826,6 +930,8 @@ mod tests {
             gain_cb: 0,
             fade_in: 0,
             fade_out: 0,
+            look: Default::default(),
+            transition: None,
         }
     }
 
@@ -976,6 +1082,364 @@ mod tests {
         long.sequence.clips[1].source_in = 25;
         assert!(long.check(0, 45).unwrap_err().contains("shorter"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn looks_and_transitions_shape_the_picture_and_the_export_alike() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let dir = scratch("looks");
+        let mut scene = scene(&dir);
+        let pixel = |x: usize, y: usize| (y * 64 + x) * 4;
+        let centre = pixel(32, 24);
+        let length = |_: &SequenceClip| Some(30);
+        // Clip 1 (file a, frames 5..15) dissolves into clip 2 (file b, 0..10).
+        // Clip 2 starts at its file's first frame, so there is no spare
+        // source until it is slipped.
+        assert!(
+            scene
+                .sequence
+                .set_transition(2, TransitionKind::Dissolve, 6, &length)
+                .is_err()
+        );
+        scene.sequence.clips[1].source_in = 5;
+        assert_eq!(
+            scene
+                .sequence
+                .set_transition(2, TransitionKind::Dissolve, 6, &length),
+            Ok(6)
+        );
+        scene.check(0, 45).unwrap();
+        let linear = |level: u8| (f32::from(level) / 255.0).powf(2.2);
+        let mixed = |frame: u64| {
+            let share = (frame - 6) as f32 / 7.0;
+            let (a, b) = (colour(5 + frame, 64), colour(frame - 5, 160));
+            std::array::from_fn::<u8, 4, _>(|channel| {
+                let light = linear(a[channel]) * (1.0 - share) + linear(b[channel]) * share;
+                (light.powf(1.0 / 2.2) * 255.0).round() as u8
+            })
+        };
+        for frame in 7..13 {
+            let pixels = renderer.render(&scene, frame).unwrap();
+            for channel in 0..3 {
+                let (got, want) = (pixels[centre + channel], mixed(frame)[channel]);
+                assert!(
+                    got.abs_diff(want) <= 4,
+                    "dissolve {frame}: {:?} is not {:?}",
+                    &pixels[centre..centre + 3],
+                    mixed(frame)
+                );
+            }
+        }
+        // The frames on either side are the clips alone.
+        let alone = |renderer: &mut SequenceRenderer, frame, source, tag| {
+            let pixels = renderer.render(&scene, frame).unwrap();
+            near(&pixels[centre..], colour(source, tag), "beside a dissolve");
+        };
+        alone(&mut renderer, 6, 11, 64);
+        alone(&mut renderer, 13, 8, 160);
+
+        // A wipe shows each clip on its own side of the edge.
+        let mut wipe = scene.clone();
+        wipe.sequence.clips[1].transition = Some(ClipTransition {
+            kind: TransitionKind::WipeRight,
+            duration: 6,
+            curve: CurveType::Linear,
+        });
+        let pixels = renderer.render(&wipe, 9).unwrap();
+        near(&pixels[pixel(4, 24)..], colour(4, 160), "wiped in");
+        near(&pixels[pixel(60, 24)..], colour(14, 64), "not yet wiped");
+        // A dip never needs the other clip, and is dark at the cut.
+        let mut dip = scene.clone();
+        dip.sequence.clips[1].source_in = 0;
+        dip.sequence.clips[1].transition = Some(ClipTransition {
+            kind: TransitionKind::Dip,
+            duration: 6,
+            curve: CurveType::Linear,
+        });
+        let full = renderer.render(&dip, 5).unwrap()[centre + 1];
+        let low = renderer.render(&dip, 9).unwrap()[centre + 1];
+        assert!(low > 0 && low < full / 4 * 3, "{low} of {full}");
+        // Two decks can cross at once: V2 over V1, both at frame 10.
+        let mut both = scene.clone();
+        both.sequence.clips.retain(|clip| clip.id != 6);
+        both.sequence.clips.push(clip(6, 1, 2, 4, 6, 5));
+        both.sequence.clips.push(clip(7, 1, 1, 10, 6, 5));
+        both.sequence
+            .set_transition(7, TransitionKind::WipeDown, 6, &length)
+            .unwrap();
+        let pixels = renderer.render(&both, 9).unwrap();
+        near(&pixels[pixel(32, 4)..], colour(4, 64), "upper track, wiped");
+        near(&pixels[pixel(32, 44)..], colour(10, 160), "upper track");
+
+        // Keyframed motion and colour: clip 5 shrinks to half and loses its
+        // colour halfway.
+        let looked = &mut scene.sequence.clips[4].look;
+        looked.set_animated(LookParam::Scale, 0, true);
+        looked.set(LookParam::Scale, 4, 0.5);
+        looked.set_animated(LookParam::Saturation, 0, true);
+        looked.set(LookParam::Saturation, 4, 0.0);
+        let pixels = renderer.render(&scene, 40).unwrap();
+        near(
+            &pixels[pixel(2, 2)..],
+            colour(20, 160),
+            "full size at first",
+        );
+        let pixels = renderer.render(&scene, 44).unwrap();
+        near(
+            &pixels[pixel(2, 2)..],
+            [0, 0, 0, 255],
+            "outside the picture",
+        );
+        let grey = &pixels[centre..centre + 3];
+        assert!(grey[0].abs_diff(grey[1]) <= 2 && grey[1].abs_diff(grey[2]) <= 2);
+        assert!(grey[0] > 40, "{grey:?}");
+        // The scene's own look is never written to.
+        assert_eq!(scene.look.params.transforms[0].scale, 1.0);
+
+        // The movie has the same pixels, in order, across all of it.
+        let out = dir.join("looks.mkv");
+        export_movie(
+            &MovieRequest {
+                scene: scene.clone(),
+                path: out.clone(),
+                preset: MoviePreset::Lossless,
+                extent: EXTENT,
+                range: (0, 45),
+            },
+            &AtomicU64::new(0),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let mut reader = SourceFrameReader::default();
+        for frame in [44_u64, 7, 9, 10, 12, 13, 42] {
+            let preview = renderer.render(&scene, frame).unwrap().to_vec();
+            let time = MediaTime::new(frame as i64, 30).unwrap();
+            let decoded = reader.frame_at(&out, time, time).unwrap();
+            for (exported, previewed) in decoded
+                .pixels
+                .data
+                .chunks_exact(4)
+                .zip(preview.chunks_exact(4))
+            {
+                assert_eq!(exported[..3], previewed[..3], "frame {frame}");
+            }
+        }
+        // Media that turns out shorter stops the export with the reason.
+        scene.sequence.clips[1].source_in = 1;
+        let error = scene.check(0, 45).unwrap_err();
+        assert!(error.contains("before the file starts"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The mix the compositor's shader is meant to compute, on the CPU.
+    fn reference(from: f32, to: f32, share: f32) -> u8 {
+        let light = |level: f32| {
+            if level <= 0.04045 {
+                level / 12.92
+            } else {
+                ((level + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let mixed = light(from / 255.0) * (1.0 - share) + light(to / 255.0) * share;
+        let encoded = if mixed <= 0.003_130_8 {
+            mixed * 12.92
+        } else {
+            1.055 * mixed.powf(1.0 / 2.4) - 0.055
+        };
+        (encoded * 255.0).round() as u8
+    }
+
+    #[test]
+    fn mixing_is_exact_in_linear_light_and_every_shape_runs_edge_to_edge() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let flat = |level: u8| {
+            VideoFramePayload::Rgba8(virtual_media::RgbaFrame {
+                extent: EXTENT,
+                data: [level, level, level, 255].repeat(64 * 48).into(),
+            })
+        };
+        let packages = std::array::from_fn(|_| DeckPackageSlot::default());
+        let params = MixerParams {
+            levels: [1.0, 0.0, 0.0, 0.0],
+            output_aspect: 64.0 / 48.0,
+            ..Default::default()
+        };
+        let clips = [clip(1, 0, 1, 0, 40, 0), clip(2, 0, 2, 40, 40, 0)];
+        let sequence = ShowSequence::default();
+        let show = |renderer: &mut SequenceRenderer, kind, duration, frame, levels: [u8; 2]| {
+            for (picture, level) in levels.into_iter().enumerate() {
+                renderer
+                    .compositor
+                    .upload_picture(&renderer.device, &renderer.queue, 0, picture, &flat(level))
+                    .unwrap();
+            }
+            let transition = Transition {
+                from: &clips[0],
+                to: &clips[1],
+                kind,
+                curve: CurveType::Linear,
+                start: 0,
+                cut: duration / 2,
+                end: duration,
+            };
+            let crossing =
+                crate::sequence_look::crossing(&params, 0, &sequence, &transition, frame, [0, 1]);
+            renderer.compose(params, &packages, &[crossing]).unwrap();
+            (renderer.pixels.clone(), transition.amount(frame))
+        };
+        // A mix of a level with itself is that level, and unequal levels mix
+        // as light does.
+        for (from, to) in [(0, 0), (1, 1), (77, 77), (255, 255), (0, 255), (200, 30)] {
+            let (pixels, share) = show(&mut renderer, TransitionKind::Dissolve, 9, 2, [from, to]);
+            let want = reference(f32::from(from), f32::from(to), share);
+            for pixel in pixels.chunks_exact(4) {
+                assert!(
+                    pixel[0].abs_diff(want) <= 1,
+                    "{from} to {to}: {pixel:?} {want}"
+                );
+                assert_eq!(pixel[3], 255);
+            }
+        }
+        // White over black: the lit share of the frame grows from the right
+        // side, and no gap or ghost shows between two pushed pictures.
+        for (kind, lit, dark) in [
+            (TransitionKind::WipeRight, (2, 24), (61, 24)),
+            (TransitionKind::WipeLeft, (61, 24), (2, 24)),
+            (TransitionKind::WipeDown, (32, 2), (32, 45)),
+            (TransitionKind::WipeUp, (32, 45), (32, 2)),
+            (TransitionKind::PushRight, (2, 24), (61, 24)),
+            (TransitionKind::PushLeft, (61, 24), (2, 24)),
+            (TransitionKind::PushDown, (32, 2), (32, 45)),
+            (TransitionKind::PushUp, (32, 45), (32, 2)),
+        ] {
+            let (pixels, _) = show(&mut renderer, kind, 9, 4, [40, 255]);
+            let at = |(x, y): (usize, usize)| pixels[(y * 64 + x) * 4];
+            assert_eq!((at(lit), at(dark)), (255, 40), "{kind:?}");
+            assert!(
+                pixels.chunks_exact(4).all(|pixel| pixel[0] >= 39),
+                "{kind:?}"
+            );
+        }
+        // A push moves the picture itself, a wipe only uncovers it.
+        let halves: Vec<u8> = (0..48 * 64)
+            .flat_map(|index| {
+                let level = if index % 64 < 32 { 90 } else { 180 };
+                [level, level, level, 255]
+            })
+            .collect();
+        renderer
+            .compositor
+            .upload_picture(
+                &renderer.device,
+                &renderer.queue,
+                0,
+                0,
+                &VideoFramePayload::Rgba8(virtual_media::RgbaFrame {
+                    extent: EXTENT,
+                    data: halves.into(),
+                }),
+            )
+            .unwrap();
+        for (kind, want) in [
+            (TransitionKind::WipeRight, 180),
+            (TransitionKind::PushRight, 90),
+        ] {
+            let transition = Transition {
+                from: &clips[0],
+                to: &clips[1],
+                kind,
+                curve: CurveType::Linear,
+                start: 0,
+                cut: 2,
+                end: 3,
+            };
+            // A quarter of the way: the left half now ends at 48 of 64.
+            let crossing =
+                crate::sequence_look::crossing(&params, 0, &sequence, &transition, 0, [0, 1]);
+            renderer.compose(params, &packages, &[crossing]).unwrap();
+            assert_eq!(renderer.pixels[(24 * 64 + 40) * 4], want, "{kind:?}");
+        }
+    }
+
+    /// `cargo test --release -p virtual-app crossing_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn crossing_cost() {
+        for extent in [[1920, 1080], [3840, 2160]] {
+            let mut renderer = SequenceRenderer::new(extent, &[]).unwrap();
+            let picture = VideoFramePayload::Rgba8(virtual_media::RgbaFrame {
+                extent,
+                data: [90, 120, 40, 255]
+                    .repeat((extent[0] * extent[1]) as usize)
+                    .into(),
+            });
+            let params = MixerParams {
+                levels: [1.0; 4],
+                ..Default::default()
+            };
+            for deck in 0..4 {
+                for slot in 0..2 {
+                    renderer
+                        .compositor
+                        .upload_picture(&renderer.device, &renderer.queue, deck, slot, &picture)
+                        .unwrap();
+                }
+            }
+            let view = renderer.target.create_view(&Default::default());
+            let packages = std::array::from_fn(|_| DeckPackageSlot::default());
+            let clips = [clip(1, 0, 1, 0, 40, 0), clip(2, 0, 2, 40, 40, 0)];
+            let transition = Transition {
+                from: &clips[0],
+                to: &clips[1],
+                kind: TransitionKind::Dissolve,
+                curve: CurveType::Linear,
+                start: 30,
+                cut: 40,
+                end: 50,
+            };
+            for count in 0..=3 {
+                let crossings: Vec<_> = (0..count)
+                    .map(|deck| {
+                        let sequence = ShowSequence::default();
+                        crate::sequence_look::crossing(
+                            &params,
+                            deck,
+                            &sequence,
+                            &transition,
+                            40,
+                            [0, 1],
+                        )
+                    })
+                    .collect();
+                let mut run = |frames: u32| {
+                    let started = Instant::now();
+                    for _ in 0..frames {
+                        renderer.compositor.draw_crossings(
+                            &renderer.device,
+                            &renderer.queue,
+                            &view,
+                            params,
+                            &packages,
+                            &crossings,
+                        );
+                        renderer
+                            .device
+                            .poll(wgpu::PollType::Wait {
+                                submission_index: None,
+                                timeout: None,
+                            })
+                            .unwrap();
+                    }
+                    started.elapsed().as_secs_f64() * 1000.0 / f64::from(frames)
+                };
+                run(20);
+                println!("{extent:?} {count} crossing: {:.2} ms", run(120));
+            }
+        }
     }
 
     #[test]

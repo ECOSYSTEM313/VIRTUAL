@@ -540,9 +540,10 @@ impl LaunchQueue {
     /// beat timeline after joining Link or receiving MIDI Start/song position.
     /// Small corrections keep the existing target so jitter cannot keep moving
     /// a launch to the next boundary indefinitely.
-    pub fn anchor_clock(&mut self, clock: &mut TempoClock, beat: f64, now_seconds: f64) {
+    /// Returns whether the clock jumped, for other work waiting on a beat.
+    pub fn anchor_clock(&mut self, clock: &mut TempoClock, beat: f64, now_seconds: f64) -> bool {
         if !beat.is_finite() || !now_seconds.is_finite() {
-            return;
+            return false;
         }
         let jumped = (beat - clock.beat_at(now_seconds)).abs() >= 1.0;
         clock.anchor_beat(beat, now_seconds);
@@ -551,6 +552,7 @@ impl LaunchQueue {
                 launch.launch_beat = clock.launch_beat(launch.quantization, now_seconds);
             }
         }
+        jumped
     }
 
     pub fn cancel(&mut self, deck: DeckId) {

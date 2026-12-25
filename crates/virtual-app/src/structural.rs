@@ -17,6 +17,7 @@ use crate::ui::UiState;
 pub(crate) struct StructuralSnapshot {
     buses: [CrossfadeBus; 4],
     equal_power: bool,
+    layer_order: [u8; 4],
     transforms: [DeckTransform; 4],
     blend_modes: [LayerBlendMode; 4],
     solo: [bool; 4],
@@ -34,6 +35,7 @@ impl StructuralSnapshot {
         Self {
             buses: std::array::from_fn(|index| mixer.deck(DeckId::ALL[index]).bus),
             equal_power: ui.equal_power,
+            layer_order: ui.layer_order,
             transforms: ui.transforms,
             blend_modes: ui.blend_modes,
             solo: ui.solo,
@@ -56,6 +58,7 @@ impl StructuralSnapshot {
             ui.effects[index].mirror = self.mirror[index];
         }
         ui.equal_power = self.equal_power;
+        ui.layer_order = self.layer_order;
         ui.transforms = self.transforms;
         ui.blend_modes = self.blend_modes;
         ui.solo = self.solo;
@@ -73,6 +76,12 @@ impl StructuralSnapshot {
             "mixer.equal_power",
             self.equal_power,
             next.equal_power,
+        );
+        changed_text(
+            &mut commands,
+            "mixer.layer_order",
+            &layer_text(self.layer_order),
+            &layer_text(next.layer_order),
         );
         for deck in 0..4 {
             let root = format!("deck.{deck}");
@@ -147,6 +156,9 @@ pub(crate) fn apply_session_parameters(
 ) {
     if let Some(value) = bool_at(parameters, "mixer.equal_power") {
         ui.equal_power = value;
+    }
+    if let Some(order) = text_at(parameters, "mixer.layer_order").and_then(parse_layers) {
+        ui.layer_order = order;
     }
     for deck in 0..4 {
         let root = format!("deck.{deck}");
@@ -961,6 +973,26 @@ fn diff_master_modulation(
     }
 }
 
+/// Decks from the bottom layer up, such as "ABDC".
+fn layer_text(order: [u8; 4]) -> String {
+    order
+        .iter()
+        .map(|deck| crate::ui::deck_label(*deck))
+        .collect()
+}
+
+fn parse_layers(text: &str) -> Option<[u8; 4]> {
+    let order: [u8; 4] = text
+        .bytes()
+        .map(|letter| letter.wrapping_sub(b'A'))
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()?;
+    let mut sorted = order;
+    sorted.sort_unstable();
+    (sorted == [0, 1, 2, 3]).then_some(order)
+}
+
 fn bus_name(value: CrossfadeBus) -> &'static str {
     match value {
         CrossfadeBus::Left => "left",
@@ -1091,6 +1123,7 @@ mod tests {
         let before = StructuralSnapshot::capture(&ui, &mixer);
         let mut desired = before.clone();
         desired.buses[0] = CrossfadeBus::Right;
+        desired.layer_order = [2, 0, 3, 1];
         desired.transforms[0].source_mode = SourceMode::Fill;
         desired.effect_slots[1][2].group = EffectGroup::Geometry;
         desired.lfos[2].lanes[1].waveform = LfoWaveform::SampleHold;

@@ -2,11 +2,13 @@
 //! its release preflight summary.
 
 use virtual_core::{ClockSource, ControlTarget, Quantization};
-use virtual_media::{CLIPS_PER_DECK, ClipAddress, ClipBank, DeckId};
+use virtual_media::{ClipBank, DeckId};
 
 use super::buttons::{self, midi_button, midi_nav_button};
 use super::theme::ThemePalette;
-use super::{MidiMapUi, PerformanceMetrics, UiAction, UiState, Workspace, mappable, widgets};
+use super::{
+    MidiMapUi, PerformanceMetrics, UiAction, UiState, Workspace, mappable, preflight, widgets,
+};
 
 pub(super) const TOP_BAR_HEIGHT: f32 = 44.0;
 pub(super) const STATUS_BAR_HEIGHT: f32 = 24.0;
@@ -21,7 +23,9 @@ pub(super) fn draw_top_bar(
 ) {
     let wide = ui.available_width() >= 1200.0;
     ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        // On a small window the two ends of the bar would meet.
+        let tight = ui.available_width() < 1080.0;
+        ui.spacing_mut().item_spacing.x = if tight { 3.0 } else { 6.0 };
         let font = super::theme::fonts::semibold(ui.ctx(), 15.0);
         ui.label(
             egui::RichText::new("VIRTUAL")
@@ -35,6 +39,7 @@ pub(super) fn draw_top_bar(
         for (workspace, label) in [
             (Workspace::Performance, "Perform"),
             (Workspace::Session, "Edit"),
+            (Workspace::Cues, "Cues"),
             (Workspace::Audio, "Audio"),
             (Workspace::Setup, "Setup"),
         ] {
@@ -186,6 +191,26 @@ fn draw_file_menu(
             command[2],
             UiAction::SaveProjectAs,
         );
+        if state.pack_progress.is_some() {
+            menu_item(
+                ui,
+                actions,
+                true,
+                "Stop packing",
+                "",
+                UiAction::CancelShowPack,
+            );
+        } else {
+            menu_item(ui, actions, editable, "Pack show…", "", UiAction::PackShow);
+            menu_item(
+                ui,
+                actions,
+                editable,
+                "Check show pack…",
+                "",
+                UiAction::CheckShowPack,
+            );
+        }
         if metrics.recovery_available {
             menu_item(
                 ui,
@@ -389,6 +414,33 @@ fn draw_tempo(
     }
 }
 
+/// The clip the armed timeline has on a deck, and the next to start there
+/// with the seconds until it does.
+fn timeline_on_deck(state: &UiState, deck: u8) -> (Option<String>, Option<(String, f64)>) {
+    let sequence = &state.sequence;
+    let frame = state.session_editor.frame;
+    let now = sequence
+        .playable_on_deck(deck, frame)
+        .map(|clip| clip.name.clone());
+    let next = sequence
+        .clips
+        .iter()
+        .filter(|clip| {
+            clip.start > frame
+                && sequence
+                    .playable_on_deck(deck, clip.start)
+                    .is_some_and(|playing| playing.id == clip.id)
+        })
+        .min_by_key(|clip| clip.start)
+        .map(|clip| {
+            (
+                clip.name.clone(),
+                sequence.rate().seconds(clip.start - frame),
+            )
+        });
+    (now, next)
+}
+
 /// Whether [`draw_notices`] has anything to say.
 pub(super) fn has_notices(state: &UiState) -> bool {
     state.save_status.error.is_some()
@@ -424,6 +476,22 @@ pub(super) fn draw_notices(
         }
         if state.session_editor.armed {
             ui.colored_label(palette.warning, "The timeline is driving Program");
+            for deck in DeckId::ALL {
+                let (now, next) = timeline_on_deck(state, deck.index() as u8);
+                let text = format!("{} {}", deck.label(), now.as_deref().unwrap_or("–"));
+                let shown = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text)
+                            .small()
+                            .color(palette.deck_color(deck)),
+                    )
+                    .truncate(),
+                );
+                if let Some((name, seconds)) = next {
+                    ui.small(format!("→ {name} in {seconds:.1} s"));
+                }
+                shown.on_hover_text("What the timeline has on this deck, and what comes next");
+            }
             if ui.button("Release timeline").clicked() {
                 state.session_editor.armed = false;
                 state.session_editor.playing = false;
@@ -461,90 +529,33 @@ pub(super) fn draw_notices(
 
 pub(super) fn draw_status_bar(
     ui: &mut egui::Ui,
-    state: &UiState,
+    state: &mut UiState,
     clips: &ClipBank,
     metrics: &PerformanceMetrics<'_>,
     palette: ThemePalette,
 ) {
-    let mut missing_media = 0;
-    let mut loading_media = 0;
-    for deck in DeckId::ALL {
-        for slot in 0..CLIPS_PER_DECK {
-            let address = ClipAddress { deck, slot };
-            if let Some(slot_state) = clips.slot(address) {
-                if slot_state.error.is_some() {
-                    missing_media += 1;
-                } else if slot_state.movie.is_none() && slot_state.pending_path.is_some() {
-                    loading_media += 1;
-                }
-            }
-        }
-    }
-    let midi_waiting = metrics
-        .midi
-        .devices
-        .iter()
-        .filter(|device| device.wanted && !device.connected)
-        .count();
-    let output_ready = state.output_enabled
-        && !metrics.output_displays.is_empty()
-        && metrics.output_health.status == "Healthy";
-    let effect_rejected = state.effect_reload_failed
-        || state.deck_effect_reload_failed
-        || state.effect_registry_errors > 0;
-    let audio_missing = metrics.audio_required && !metrics.audio_connected;
-    let blockers = [
-        (!output_ready, "output not ready".to_owned()),
-        (
-            missing_media > 0,
-            format!("{missing_media} missing clip(s)"),
-        ),
-        (
-            loading_media > 0,
-            format!("{loading_media} clip(s) loading"),
-        ),
-        (
-            midi_waiting > 0,
-            format!("{midi_waiting} MIDI device(s) absent"),
-        ),
-        (audio_missing, "audio input disconnected".to_owned()),
-        (effect_rejected, "effect package rejected".to_owned()),
-        (metrics.project_dirty, "unsaved changes".to_owned()),
-        (state.save_status.pending > 0, "saving".to_owned()),
-        (state.save_status.error.is_some(), "save failed".to_owned()),
-    ];
-    let ready = preflight_ready(blockers.each_ref().map(|(blocked, _)| *blocked));
+    let output_ready = preflight::output_ready(state, metrics);
+    let open = preflight::problems(state, clips, metrics);
+    let ready = open.is_empty();
 
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let summary = if ready {
             "Ready for show".to_owned()
         } else {
-            blockers
-                .iter()
-                .filter(|(blocked, _)| *blocked)
-                .map(|(_, reason)| reason.as_str())
-                .collect::<Vec<_>>()
-                .join(" · ")
+            open.join(" · ")
         };
-        let preflight = widgets::lamp(
-            ui,
-            if ready {
-                palette.success
-            } else {
-                palette.warning
-            },
-            &summary,
-        );
-        if effect_rejected {
-            preflight.on_hover_text(format!(
-                "{}\n{}\n{}",
-                state.effect_reload_status,
-                state.deck_effect_reload_status,
-                state.effect_registry_status
-            ));
+        let color = if ready {
+            palette.success
         } else {
-            preflight.on_hover_text("Show preflight");
+            palette.warning
+        };
+        if widgets::lamp(ui, color, &summary)
+            .interact(egui::Sense::click())
+            .on_hover_text("Show check · click for every check and the crew's checklist")
+            .clicked()
+        {
+            state.preflight.open = !state.preflight.open;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
@@ -580,6 +591,9 @@ pub(super) fn draw_status_bar(
                 };
                 widgets::lamp(ui, color, label);
             }
+            if let Some((done, total)) = state.pack_progress {
+                ui.small(format!("{:.0}%", done as f64 / total.max(1) as f64 * 100.0));
+            }
             if !metrics.project_status.is_empty() {
                 ui.separator();
                 ui.add(
@@ -590,23 +604,4 @@ pub(super) fn draw_status_bar(
             }
         });
     });
-}
-
-fn preflight_ready(blockers: [bool; 9]) -> bool {
-    !blockers.into_iter().any(|blocked| blocked)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_required_show_check_blocks_readiness_independently() {
-        assert!(preflight_ready([false; 9]));
-        for index in 0..9 {
-            let mut blockers = [false; 9];
-            blockers[index] = true;
-            assert!(!preflight_ready(blockers), "blocker {index}");
-        }
-    }
 }

@@ -7,16 +7,19 @@
 mod audio;
 mod automation;
 pub(crate) mod buttons;
+mod clip_look;
 mod clips;
+pub(crate) mod cues;
 mod deck;
 mod diagnostics;
 pub(crate) mod drop_targets;
-mod generator;
+pub(crate) mod generator;
 mod inspector;
 mod master_fx;
 mod midi;
 mod midi_manager;
 mod monitors;
+pub(crate) mod preflight;
 mod program;
 pub(crate) mod session;
 mod setup;
@@ -66,6 +69,7 @@ pub(crate) enum Workspace {
     #[default]
     Performance,
     Session,
+    Cues,
     Audio,
     Setup,
 }
@@ -92,6 +96,10 @@ pub struct UiState {
     /// Bin position of the open sequence.
     pub(crate) active_sequence: usize,
     pub(crate) session_editor: session::SessionEditor,
+    pub(crate) cues: cues::CueState,
+    pub(crate) preflight: preflight::PreflightState,
+    /// Bytes done and in all, while a show pack is written or checked.
+    pub(crate) pack_progress: Option<(u64, u64)>,
     pub(crate) program_texture: Option<egui::TextureId>,
     pub master_opacity: f32,
     pub blackout: bool,
@@ -152,6 +160,7 @@ pub struct UiState {
     pub camera_fps: u32,
     pub camera_fps_denominator: u32,
     pub capture_pixel_format: virtual_media::CapturePixelFormat,
+    pub(crate) generator_studio: generator::GeneratorStudio,
     /// Pattern the generator loader puts on a deck.
     pub generator_pattern: virtual_generate::RecursivePattern,
     /// Per-deck generator window visibility.
@@ -221,6 +230,9 @@ impl Default for UiState {
             parked: Vec::new(),
             active_sequence: 0,
             session_editor: Default::default(),
+            cues: Default::default(),
+            preflight: Default::default(),
+            pack_progress: None,
             program_texture: None,
             master_opacity: 1.0,
             blackout: false,
@@ -274,6 +286,7 @@ impl Default for UiState {
             camera_fps: 30,
             camera_fps_denominator: 1,
             capture_pixel_format: virtual_media::CapturePixelFormat::Auto,
+            generator_studio: Default::default(),
             generator_pattern: virtual_generate::RecursivePattern::default(),
             generator_windows: [false; 4],
             generator_seen: [false; 4],
@@ -462,6 +475,11 @@ pub enum UiAction {
     Seek(DeckId),
     Launch(ClipAddress),
     LaunchScene(usize),
+    Cue(virtual_core::cue::CueControl),
+    /// Make this the cue the next Go fires.
+    StandByCue(u64),
+    /// Recall a mix snapshot over the operator's recall time.
+    RecallSnapshot(u64),
     ClearSlot(ClipAddress),
     MoveClip {
         from: ClipAddress,
@@ -483,6 +501,12 @@ pub enum UiAction {
     /// Choose a replacement file for a pool asset.
     RelinkPoolMedia(u64),
     SaveProjectAs,
+    /// Copy the show and every file it uses into one folder.
+    PackShow,
+    /// Compare a show pack with its manifest.
+    CheckShowPack,
+    CancelShowPack,
+    SavePreflightReport(serde_json::Value),
     OpenProject,
     BrowseOpenProject,
     /// A show picked from File → Open recent.
@@ -947,6 +971,8 @@ pub fn draw(
 
     if state.show_mode {
         state.workspace = Workspace::Performance;
+        // A rehearsal must never swallow a cue of the real show.
+        state.cues.rehearse = false;
     }
     let midi_map = buttons::current_map().expect("buttons::begin_frame runs first");
     let chrome = |margin: egui::Margin| {
@@ -999,6 +1025,17 @@ pub fn draw(
                     });
             });
     }
+    if state.show_mode && !state.cues.list.is_empty() {
+        egui::Panel::top("cue-strip")
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.surface)
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show(root_ui, |ui| {
+                cues::draw_strip(ui, state, clips, palette, &midi_map, &mut actions);
+            });
+    }
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
@@ -1010,6 +1047,9 @@ pub fn draw(
                 Workspace::Performance => {}
                 Workspace::Session => {
                     session::draw_workspace(ui, state, clips, &mut actions);
+                }
+                Workspace::Cues => {
+                    cues::draw_workspace(ui, state, mixer, clips, palette, &midi_map, &mut actions);
                 }
                 Workspace::Audio | Workspace::Setup => {
                     egui::ScrollArea::vertical()
@@ -1060,6 +1100,7 @@ pub fn draw(
     if !state.show_mode {
         state.theme.editor_ui(ctx);
     }
+    preflight::draw_window(ctx, state, clips, &metrics, palette, &mut actions);
     draw_midi_manager(ctx, state, &mut metrics.midi, &palette, &mut actions);
     let generator_map = buttons::current_map().expect("buttons::begin_frame runs first");
     generator::draw_generator_windows(
@@ -1067,6 +1108,7 @@ pub fn draw(
         state,
         mixer,
         metrics.generator_stats,
+        metrics.audio_connected,
         palette,
         &generator_map,
         &mut actions,
@@ -1097,7 +1139,7 @@ fn waveform_label(waveform: LfoWaveform) -> &'static str {
     }
 }
 
-fn deck_label(deck: u8) -> char {
+pub(crate) fn deck_label(deck: u8) -> char {
     char::from(b'A'.saturating_add(deck.min(3)))
 }
 

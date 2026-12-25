@@ -1,6 +1,8 @@
 //! Frame-based planned-show edits. Independent of UI, media decoding and wall time.
 use serde::{Deserialize, Serialize};
 
+use crate::sequence_look::{ClipLook, ClipTransition, MIN_TRANSITION};
+
 /// Video and audio clips together.
 pub const MAX_SEQUENCE_CLIPS: usize = 1024;
 pub const MAX_SEQUENCE_MARKERS: usize = 128;
@@ -153,11 +155,18 @@ pub struct SequenceClip {
     /// Audio gain in tenths of a decibel (centibels); 0 is unity.
     #[serde(default)]
     pub gain_cb: i16,
-    /// Audio fade lengths in sequence frames, from each end of the clip.
+    /// Fade lengths in sequence frames, from each end of the clip: of the
+    /// sound on an audio track, of the picture on a video track.
     #[serde(default)]
     pub fade_in: u64,
     #[serde(default)]
     pub fade_out: u64,
+    /// Picture settings and their keyframes.
+    #[serde(default, skip_serializing_if = "ClipLook::is_empty")]
+    pub look: ClipLook,
+    /// Transition from the clip that ends where this one starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<ClipTransition>,
 }
 
 /// Gain limits in centibels: −60 dB to +24 dB.
@@ -243,6 +252,10 @@ impl SequenceClip {
         } else {
             first
         };
+        // Keyframes count from the start, which a head edit moves.
+        if edge == Edge::Head {
+            self.look.shift(-delta);
+        }
     }
 }
 
@@ -535,6 +548,10 @@ impl ShowSequence {
                 || clip.fade_in > limit
                 || clip.fade_out > limit
                 || clip.source_end() > limit.saturating_mul(10)
+                || !clip.look.valid()
+                || clip.transition.is_some_and(|transition| {
+                    !(MIN_TRANSITION..=limit).contains(&transition.duration)
+                })
             {
                 return Err("Invalid sequence clip");
             }
@@ -654,7 +671,7 @@ impl ShowSequence {
 
     /// Timeline frames the head and the tail could grow before running out
     /// of source. A reversed clip's head grows into later source.
-    fn room(clip: &SequenceClip, source_len: SourceLen) -> (i64, i64) {
+    pub(crate) fn room(clip: &SequenceClip, source_len: SourceLen) -> (i64, i64) {
         let before = clip.unscale(clip.source_in) as i64;
         let after = Self::source_after(clip, source_len);
         let after = if after >= i64::MAX / 8 {
@@ -816,6 +833,10 @@ impl ShowSequence {
             .unwrap_or(u64::MAX);
         let (used, low) = (clip.source_used(), clip.source_in);
         let clip = &mut self.clips[index];
+        // Keyframes stay with the moment they were set on: as the clip gets
+        // longer they spread out.
+        clip.look
+            .stretch(speed.unsigned_abs(), clip.speed.unsigned_abs());
         clip.speed = speed;
         clip.duration = clip.unscale(used).clamp(1, wall - clip.start);
         // Playback starts from the same picture: the range's low end going
@@ -1395,6 +1416,7 @@ impl ShowSequence {
         clip.resize(Edge::Tail, -((clip.duration - offset) as i64));
         // A cut is not a fade: each piece keeps only its outer fade.
         right.fade_in = 0;
+        right.transition = None;
         clip.fade_out = 0;
         self.clips.push(right);
         true
@@ -1431,6 +1453,8 @@ mod tests {
             gain_cb: 0,
             fade_in: 0,
             fade_out: 0,
+            look: Default::default(),
+            transition: None,
             enabled: true,
         }
     }

@@ -2,10 +2,12 @@
 
 mod actions;
 mod audition;
+mod cues;
 mod devices;
 mod effects;
 mod link;
 mod media;
+mod mix;
 mod ndi;
 mod osc;
 mod output;
@@ -19,9 +21,12 @@ mod recent;
 mod recovery;
 mod runtime;
 mod sequence;
+mod sequence_live;
+mod sequence_look;
 mod sequence_render;
 mod session_audio;
 mod shortcuts;
+mod show_pack;
 mod structural;
 mod ui;
 
@@ -33,6 +38,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use output::{OutputLifecycle, describe_monitors, monitor_id};
 use structural::StructuralSnapshot;
+use virtual_core::cue::CueControl;
 use virtual_core::{
     Clock, ControlTarget, FIXED_DECK_EFFECT_PARAMETER_COUNT, MediaTime, MidiClockFollower,
     MidiMapper, Quantization, TapTempo, TempoClock, effect_parameter_key,
@@ -103,13 +109,14 @@ struct State {
     compositor: FourDeckCompositor,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
-    sequence_export: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    sequence_export: Option<sequence::TimelineExport>,
     pool_worker: pool::PoolWorker,
     audition_worker: audition::AuditionWorker,
     session_audio: session_audio::SessionAudio,
     wave_worker: pool::WaveWorker,
     preview_worker: sequence_render::PreviewWorker,
     movie_job: Option<sequence_render::MovieJob>,
+    pack_job: Option<show_pack::PackJob>,
     audio_export: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     clock: Clock,
     ui: ui::UiState,
@@ -141,6 +148,10 @@ struct State {
     last_transport_updates: [Instant; 4],
     media_origins: [Option<MediaTime>; 4],
     playback_generations: [u64; 4],
+    /// The generation each deck last showed a frame of: behind the playback
+    /// generation while its decoder starts or seeks.
+    presented_generations: [Option<u64>; 4],
+    live_shots: sequence_live::LiveShots,
     modifiers: ModifiersState,
     project_path: Option<PathBuf>,
     project_id: String,
@@ -382,8 +393,28 @@ impl State {
         if self.ui.session_key(code, self.modifiers) {
             return;
         }
+        if self.ui.cue_undo_key(code, self.modifiers) {
+            return;
+        }
         let now = Instant::now();
         match code {
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::PageDown | KeyCode::PageUp
+                if self.ui.cue_keys() =>
+            {
+                let control = match code {
+                    KeyCode::PageDown => CueControl::Next,
+                    KeyCode::PageUp => CueControl::Previous,
+                    _ => CueControl::Go,
+                };
+                self.dispatch_control_update(
+                    virtual_core::ControlUpdate {
+                        target: ControlTarget::Cue(control),
+                        value: 1.0,
+                    },
+                    CommandOrigin::Keyboard,
+                    now,
+                );
+            }
             KeyCode::KeyB => self.dispatch_control_update(
                 virtual_core::ControlUpdate {
                     target: ControlTarget::MasterBlackout,
@@ -719,6 +750,7 @@ impl State {
             wave_worker: pool::WaveWorker::new(),
             preview_worker: sequence_render::PreviewWorker::new(),
             movie_job: None,
+            pack_job: None,
             audio_export: None,
             clock: Clock::new(Instant::now()),
             ui,
@@ -754,6 +786,8 @@ impl State {
             last_transport_updates: [Instant::now(); 4],
             media_origins: [None; 4],
             playback_generations: [0; 4],
+            presented_generations: [None; 4],
+            live_shots: Default::default(),
             modifiers: ModifiersState::empty(),
             project_path: None,
             project_id,
@@ -830,6 +864,7 @@ impl State {
         self.poll_sequence_export();
         self.poll_audio_export();
         self.poll_movie_export();
+        self.poll_show_pack();
         self.poll_sequence_preview();
         self.poll_media_pool();
         self.poll_audition(Instant::now());
@@ -852,6 +887,7 @@ impl State {
         self.update_playback(now);
         self.process_session_audio();
         self.process_sequence(now);
+        self.update_live_shots();
         self.apply_clip_automation(now);
         if let Some(input) = &self.audio_input {
             input.set_settings(self.ui.audio_analysis);
@@ -865,6 +901,8 @@ impl State {
             }
             self.apply_audio_mappings(now);
         }
+        // After every other hand on the mix, so a fade can tell theirs apart.
+        self.process_cues(now);
         let time = self.clock.tick(now);
         let show_time = ShowTime {
             frame_id: time.frame,
@@ -1161,57 +1199,102 @@ impl State {
                                 schema,
                             )
                         });
-                        self.compositor.draw_with_deck_packages(
-                            &self.gpu.device,
-                            &self.gpu.queue,
-                            &mut encoder,
-                            composition_target,
-                            MixerParams {
-                                levels: std::array::from_fn(|index| {
-                                    let deck = self.mixer.deck(DeckId::ALL[index]);
-                                    if matches!(
-                                        deck.state,
-                                        DeckState::Ready(_)
-                                            | DeckState::Live(_)
-                                            | DeckState::Generator(_)
-                                    ) {
-                                        deck.level
-                                    } else {
-                                        0.0
+                        let mut params = MixerParams {
+                            levels: std::array::from_fn(|index| {
+                                let deck = self.mixer.deck(DeckId::ALL[index]);
+                                if matches!(
+                                    deck.state,
+                                    DeckState::Ready(_)
+                                        | DeckState::Live(_)
+                                        | DeckState::Generator(_)
+                                ) {
+                                    deck.level
+                                } else {
+                                    0.0
+                                }
+                            }),
+                            solo: self.ui.solo,
+                            bypassed: self.ui.bypassed,
+                            buses: std::array::from_fn(|index| {
+                                match self.mixer.deck(DeckId::ALL[index]).bus {
+                                    CrossfadeBus::Left => MixerBus::A,
+                                    CrossfadeBus::Right => MixerBus::B,
+                                }
+                            }),
+                            crossfade_gains: crossfade_gains(
+                                self.ui.crossfader,
+                                self.ui.equal_power,
+                            ),
+                            layer_order: self.ui.layer_order,
+                            pinned_deck: self.ui.pinned_deck.map(|deck| deck.index() as u8),
+                            transforms: self.ui.transforms,
+                            blend_modes: self.ui.blend_modes,
+                            output_aspect: self.ui.composition_extent[0] as f32
+                                / self.ui.composition_extent[1].max(1) as f32,
+                            effects: self.ui.effects,
+                            master_opacity: self.ui.master_opacity,
+                            time_seconds: effect_time,
+                            blackout: self.ui.blackout,
+                        };
+                        // Modulation rides on top of a clip's amounts.
+                        let modulated = |deck: usize, effects| {
+                            self.ui.lfos[deck].apply_with_audio(
+                                effects,
+                                effect_time,
+                                beat_position,
+                                audio_sources,
+                            )
+                        };
+                        // What the armed timeline's clips ask of their decks.
+                        let sequence = &self.ui.sequence;
+                        let frame = self.ui.session_editor.frame;
+                        let pictures = self.live_pictures();
+                        let mut crossings = Vec::new();
+                        for (index, deck) in pictures.iter().enumerate() {
+                            if let Some(clip) = self.live_clip(index) {
+                                if let Some(sides) = deck.crossing
+                                    && let Some(transition) =
+                                        sequence.transition_at(clip.track, frame)
+                                {
+                                    let mut crossing = sequence_look::crossing(
+                                        &params,
+                                        index,
+                                        sequence,
+                                        &transition,
+                                        frame,
+                                        sides,
+                                    );
+                                    for side in [&mut crossing.from, &mut crossing.to] {
+                                        side.effects = modulated(index, side.effects);
                                     }
-                                }),
-                                solo: self.ui.solo,
-                                bypassed: self.ui.bypassed,
-                                buses: std::array::from_fn(|index| {
-                                    match self.mixer.deck(DeckId::ALL[index]).bus {
-                                        CrossfadeBus::Left => MixerBus::A,
-                                        CrossfadeBus::Right => MixerBus::B,
-                                    }
-                                }),
-                                crossfade_gains: crossfade_gains(
-                                    self.ui.crossfader,
-                                    self.ui.equal_power,
-                                ),
-                                layer_order: self.ui.layer_order,
-                                pinned_deck: self.ui.pinned_deck.map(|deck| deck.index() as u8),
-                                transforms: self.ui.transforms,
-                                blend_modes: self.ui.blend_modes,
-                                output_aspect: self.ui.composition_extent[0] as f32
-                                    / self.ui.composition_extent[1].max(1) as f32,
-                                effects: std::array::from_fn(|index| {
-                                    self.ui.lfos[index].apply_with_audio(
-                                        self.ui.effects[index],
-                                        effect_time,
-                                        beat_position,
-                                        audio_sources,
-                                    )
-                                }),
-                                master_opacity: self.ui.master_opacity,
-                                time_seconds: effect_time,
-                                blackout: self.ui.blackout,
-                            },
-                            &deck_packages,
-                        );
+                                    crossings.push(crossing);
+                                }
+                                sequence_look::apply(&mut params, index, sequence, clip, frame);
+                            }
+                            params.effects[index] = modulated(index, params.effects[index]);
+                        }
+                        self.compositor
+                            .show_pictures(pictures.map(|deck| deck.shown));
+                        if crossings.is_empty() {
+                            self.compositor.draw_with_deck_packages(
+                                &self.gpu.device,
+                                &self.gpu.queue,
+                                &mut encoder,
+                                composition_target,
+                                params,
+                                &deck_packages,
+                            );
+                        } else {
+                            // Submitted at once, ahead of this frame's encoder.
+                            self.compositor.draw_crossings(
+                                &self.gpu.device,
+                                &self.gpu.queue,
+                                composition_target,
+                                params,
+                                &deck_packages,
+                                &crossings,
+                            );
+                        }
                     }
                     BuiltInRenderStage::MasterEffects { .. } if master_effects_active => {
                         self.master_effect_processor.draw_modulated_at(
@@ -1383,7 +1466,9 @@ fn current_control_value(
         | ControlTarget::DeckLayerUp(_)
         | ControlTarget::DeckLayerDown(_)
         | ControlTarget::LayerReset
-        | ControlTarget::UiButton(_) => 0.0,
+        | ControlTarget::UiButton(_)
+        | ControlTarget::Cue(_)
+        | ControlTarget::SnapshotRecall(_) => 0.0,
         ControlTarget::DeckMute(deck) => deck_id(deck)
             .map(|deck| f32::from(ui.bypassed[deck.index()]))
             .unwrap_or_default(),

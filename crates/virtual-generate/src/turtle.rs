@@ -39,6 +39,7 @@ impl Builder {
             t,
             trace: [0.0, 1.0, 0.0],
             echo: 0,
+            level: 1.0,
         });
         true
     }

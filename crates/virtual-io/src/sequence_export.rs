@@ -2,6 +2,7 @@
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use virtual_core::sequence::{ShowSequence, is_audio, track_label};
+use virtual_core::sequence_look::TransitionKind;
 
 fn time(frame: u64, rate: f64) -> Value {
     json!({"OTIO_SCHEMA":"RationalTime.1", "value":frame, "rate":rate})
@@ -44,6 +45,20 @@ pub fn sequence_otio(sequence: &ShowSequence, sources: &[(u64, PathBuf)]) -> Res
                 children.push(json!({"OTIO_SCHEMA":"Gap.1", "name":"", "metadata":{}, "effects":[], "markers":[],
                     "source_range":range(0,clip.start-cursor,fps)}));
             }
+            // Transitions sit between their clips, whose ranges stay as cut;
+            // the offsets say how far each one reaches past the cut.
+            if let Some(transition) = sequence.transition_into(clip) {
+                let kind = match transition.kind {
+                    TransitionKind::Dissolve => "SMPTE_Dissolve",
+                    _ => "Custom_Transition",
+                };
+                children.push(
+                    json!({"OTIO_SCHEMA":"Transition.1", "name":transition.kind.label(),
+                    "transition_type":kind, "metadata":{"virtual":{"kind":transition.kind, "curve":transition.curve}},
+                    "in_offset":time(transition.cut - transition.start, fps),
+                    "out_offset":time(transition.end - transition.cut, fps)}),
+                );
+            }
             let source = sources
                 .iter()
                 .find(|(id, _)| *id == clip.id)
@@ -61,9 +76,21 @@ pub fn sequence_otio(sequence: &ShowSequence, sources: &[(u64, PathBuf)]) -> Res
                 json!([{"OTIO_SCHEMA":"LinearTimeWarp.1", "name":"Speed", "effect_name":"LinearTimeWarp",
                     "time_scalar":f64::from(clip.speed) / 100.0, "metadata":{}}])
             };
+            let mut details = json!({"clip_id":clip.id,"asset":clip.asset,"link":clip.link,
+                "speed_percent":clip.speed,"source_frames":clip.source_used()});
+            // OTIO has no standard form for fades, gain, motion and effects:
+            // they travel as VIRTUAL's own metadata, for a person to rebuild.
+            if clip.fade_in > 0 || clip.fade_out > 0 {
+                details["fades"] = json!({"in":clip.fade_in,"out":clip.fade_out});
+            }
+            if clip.gain_cb != 0 {
+                details["gain_db"] = json!(f64::from(clip.gain_cb) / 10.0);
+            }
+            if !clip.look.is_empty() {
+                details["look"] = json!(clip.look);
+            }
             children.push(json!({"OTIO_SCHEMA":"Clip.2", "name":clip.name,
-                "metadata":{"virtual":{"clip_id":clip.id,"asset":clip.asset,"link":clip.link,
-                    "speed_percent":clip.speed,"source_frames":clip.source_used()}},
+                "metadata":{"virtual":details},
                 "effects":effects, "markers":[], "enabled":clip.enabled,
                 "source_range":range(clip.source_in,clip.duration,fps),
                 "active_media_reference_key":"DEFAULT_MEDIA", "media_references":{"DEFAULT_MEDIA":reference}}));
@@ -97,6 +124,35 @@ pub fn sequence_otio(sequence: &ShowSequence, sources: &[(u64, PathBuf)]) -> Res
             "drop_frame":rate.drop_frame()}},
         "tracks":{"OTIO_SCHEMA":"Stack.1", "name":"tracks", "source_range":null, "metadata":{}, "effects":[], "markers":markers,"children":tracks}}),
     )
+}
+
+/// What an exported timeline carries only as VIRTUAL metadata, which other
+/// applications ignore; `None` when nothing is lost on them.
+pub fn otio_omissions(sequence: &ShowSequence) -> Option<String> {
+    let count = |test: &dyn Fn(&virtual_core::sequence::SequenceClip) -> bool| {
+        sequence.clips.iter().filter(|clip| test(clip)).count()
+    };
+    let parts: Vec<String> = [
+        (count(&|clip| !clip.look.is_empty()), "clip look(s)"),
+        (
+            count(&|clip| clip.fade_in > 0 || clip.fade_out > 0),
+            "clip(s) with fades",
+        ),
+        (count(&|clip| clip.gain_cb != 0), "clip gain(s)"),
+        (
+            count(&|clip| {
+                sequence
+                    .transition_into(clip)
+                    .is_some_and(|transition| transition.kind != TransitionKind::Dissolve)
+            }),
+            "dip(s) or wipe(s)",
+        ),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("{count} {what}"))
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 pub fn export_sequence_otio(
@@ -162,6 +218,8 @@ mod tests {
             gain_cb: 0,
             fade_in: 0,
             fade_out: 0,
+            look: Default::default(),
+            transition: None,
             enabled: false,
         });
         let doc = sequence_otio(&sequence, &[(1, PathBuf::from("/tmp/shot #1.mov"))]).unwrap();
@@ -181,6 +239,53 @@ mod tests {
         );
         assert_eq!(doc["tracks"]["children"].as_array().unwrap().len(), 4);
         assert!(sequence_otio(&sequence, &[]).is_err());
+    }
+
+    #[test]
+    fn transitions_export_between_their_clips_and_looks_are_reported_not_lost() {
+        use virtual_core::sequence_look::LookParam;
+        let shot = |id: u64, start: u64| -> SequenceClip {
+            serde_json::from_value(json!({"id":id, "track":0, "asset":1, "name":"Shot",
+                "start":start, "duration":60, "source_in":100}))
+            .unwrap()
+        };
+        let mut sequence = ShowSequence {
+            clips: vec![shot(1, 0), shot(2, 60)],
+            ..Default::default()
+        };
+        let sources = [1, 2].map(|id| (id, PathBuf::from("/tmp/shot.mov")));
+        assert_eq!(otio_omissions(&sequence), None);
+        sequence
+            .set_transition(2, TransitionKind::Dissolve, 15, &|_| None)
+            .unwrap();
+        assert_eq!(otio_omissions(&sequence), None);
+        let doc = sequence_otio(&sequence, &sources).unwrap();
+        let children = doc["tracks"]["children"][0]["children"].as_array().unwrap();
+        assert_eq!(children.len(), 3);
+        assert_eq!(children[1]["OTIO_SCHEMA"], "Transition.1");
+        assert_eq!(children[1]["transition_type"], "SMPTE_Dissolve");
+        assert_eq!(children[1]["in_offset"]["value"], 7);
+        assert_eq!(children[1]["out_offset"]["value"], 8);
+        // The clips keep the ranges they were cut to.
+        assert_eq!(children[2]["source_range"]["start_time"]["value"], 100);
+        assert_eq!(children[2]["source_range"]["duration"]["value"], 60);
+        // What OTIO cannot say is kept as metadata and named to the user.
+        sequence.clips[0].fade_in = 10;
+        sequence.clips[1].look.set(LookParam::Scale, 0, 0.5);
+        sequence.clips[1].transition.as_mut().unwrap().kind = TransitionKind::WipeLeft;
+        let omitted = otio_omissions(&sequence).unwrap();
+        assert_eq!(
+            omitted,
+            "1 clip look(s), 1 clip(s) with fades, 1 dip(s) or wipe(s)"
+        );
+        let doc = sequence_otio(&sequence, &sources).unwrap();
+        let children = &doc["tracks"]["children"][0]["children"];
+        assert_eq!(children[1]["transition_type"], "Custom_Transition");
+        assert_eq!(children[0]["metadata"]["virtual"]["fades"]["in"], 10);
+        assert_eq!(
+            children[2]["metadata"]["virtual"]["look"][0]["param"],
+            "scale"
+        );
     }
 
     #[test]
@@ -205,6 +310,8 @@ mod tests {
             gain_cb: 0,
             fade_in: 0,
             fade_out: 0,
+            look: Default::default(),
+            transition: None,
             enabled: true,
         };
         // An L-cut: the audio runs ten frames longer than its picture.

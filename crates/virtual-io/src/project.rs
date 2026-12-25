@@ -23,7 +23,7 @@ pub const MODULATION_SOURCES: usize = 10 + SPECTRUM_BANDS;
 /// Enabled, rate, depth, phase and offset.
 pub const LFO_CONTROL_PARAMETERS: u8 = 5;
 /// Length of `virtual_generate::GENERATOR_PARAMETERS`; ids are append-only.
-pub const GENERATOR_PARAMETER_COUNT: u8 = 46;
+pub const GENERATOR_PARAMETER_COUNT: u8 = 52;
 const MINIMUM_PROJECT_VERSION: u32 = 1;
 pub const DECK_COUNT: usize = 4;
 pub const CLIPS_PER_DECK: usize = 8;
@@ -45,6 +45,18 @@ pub struct MediaAssetProject {
     /// Bin (folder) the asset is filed in; empty is the top level.
     #[serde(default)]
     pub bin: String,
+}
+
+pub const MAX_CHECKLIST: usize = 64;
+pub const MAX_GENERATOR_LOOKS: usize = 64;
+
+/// One line of the show's own checklist.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChecklistItemProject {
+    pub text: String,
+    /// When it was signed off, in seconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,6 +83,18 @@ pub struct ProjectFile {
     /// Media pool for the timeline, independent of the deck clip grid.
     #[serde(default)]
     pub media: Vec<MediaAssetProject>,
+    /// The prepared order of the show.
+    #[serde(default, skip_serializing_if = "virtual_core::cue::CueList::is_empty")]
+    pub cues: virtual_core::cue::CueList,
+    /// Mixes that can be recalled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshots: Vec<SnapshotProject>,
+    /// What the crew signs off by hand before the doors open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checklist: Vec<ChecklistItemProject>,
+    /// Generator looks the operator kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generator_looks: Vec<GeneratorLookProject>,
     pub settings: ProjectSettings,
     pub decks: Vec<DeckProject>,
     #[serde(default)]
@@ -92,6 +116,10 @@ impl Default for ProjectFile {
             other_sequences: Vec::new(),
             active_sequence: 0,
             media: Vec::new(),
+            cues: Default::default(),
+            snapshots: Vec::new(),
+            checklist: Vec::new(),
+            generator_looks: Vec::new(),
             settings: ProjectSettings::default(),
             decks: (0..DECK_COUNT)
                 .map(|index| DeckProject {
@@ -142,6 +170,44 @@ impl ProjectFile {
             })
         {
             return Err(ProjectError::InvalidValue("media pool is invalid".into()));
+        }
+        self.cues
+            .validate()
+            .map_err(|error| ProjectError::InvalidValue(error.into()))?;
+        if self.checklist.len() > MAX_CHECKLIST
+            || self.checklist.iter().any(|item| item.text.len() > 256)
+        {
+            return Err(ProjectError::InvalidValue(
+                "the checklist is invalid".into(),
+            ));
+        }
+        if self.generator_looks.len() > MAX_GENERATOR_LOOKS
+            || self
+                .generator_looks
+                .iter()
+                .enumerate()
+                .any(|(index, look)| {
+                    look.id == 0
+                        || look.name.len() > 256
+                        || !look.settings.valid()
+                        || self.generator_looks[..index]
+                            .iter()
+                            .any(|other| other.id == look.id)
+                })
+        {
+            return Err(ProjectError::InvalidValue(
+                "a generator look is invalid".into(),
+            ));
+        }
+        if self.snapshots.len() > MAX_SNAPSHOTS
+            || self.snapshots.iter().enumerate().any(|(index, snapshot)| {
+                !snapshot.valid()
+                    || self.snapshots[..index]
+                        .iter()
+                        .any(|other| other.id == snapshot.id)
+            })
+        {
+            return Err(ProjectError::InvalidValue("snapshots are invalid".into()));
         }
         if self
             .sequences()
@@ -413,9 +479,9 @@ impl ProjectFile {
                 ),
                 (
                     "generator",
-                    deck.generator.as_ref().is_some_and(|generator| {
-                        generator.resolution.contains(&0) || generator.fps == 0
-                    }),
+                    deck.generator
+                        .as_ref()
+                        .is_some_and(|generator| !generator.valid()),
                 ),
                 (
                     "clip_playback",
@@ -652,7 +718,10 @@ fn valid_control_target(target: ControlTargetProject) -> bool {
         | ControlTargetProject::DeckLayerTop { deck }
         | ControlTargetProject::DeckLayerUp { deck }
         | ControlTargetProject::DeckLayerDown { deck } => deck < 4,
-        ControlTargetProject::LayerReset | ControlTargetProject::UiButton { .. } => true,
+        ControlTargetProject::LayerReset
+        | ControlTargetProject::UiButton { .. }
+        | ControlTargetProject::Cue { .. } => true,
+        ControlTargetProject::SnapshotRecall { index } => index < virtual_core::MAPPED_SNAPSHOTS,
         ControlTargetProject::ClipLaunch { deck, slot } => deck < 4 && slot < 8,
         ControlTargetProject::SceneLaunch { slot } => slot < 8,
         ControlTargetProject::EffectParameter {
@@ -962,6 +1031,151 @@ impl Default for MasterLfoProject {
             unipolar: false,
             invert: false,
         }
+    }
+}
+
+pub const MAX_SNAPSHOTS: usize = 128;
+
+/// A stored mix: how the decks are blended and treated, not what they play.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotProject {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub scope: SnapshotScopeProject,
+    pub crossfader: f32,
+    #[serde(default = "yes")]
+    pub equal_power: bool,
+    pub master_opacity: f32,
+    pub layer_order: [u8; 4],
+    #[serde(default)]
+    pub pinned_deck: Option<u8>,
+    #[serde(default)]
+    pub master_effects: MasterEffectsProject,
+    #[serde(default)]
+    pub master_modulation: MasterModulationProject,
+    pub decks: Vec<DeckMixProject>,
+}
+
+/// The part of a deck that a snapshot stores.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeckMixProject {
+    pub level: f32,
+    pub bus: CrossfadeBusProject,
+    #[serde(default)]
+    pub solo: bool,
+    #[serde(default)]
+    pub bypassed: bool,
+    #[serde(default)]
+    pub transform: TransformProject,
+    #[serde(default)]
+    pub blend_mode: BlendModeProject,
+    #[serde(default)]
+    pub effects: EffectProject,
+    #[serde(default)]
+    pub package: DeckPackageProject,
+    #[serde(default = "default_lfos")]
+    pub lfos: Vec<LfoProject>,
+    #[serde(default = "default_mod_routes")]
+    pub mod_routes: Vec<ModRouteProject>,
+}
+
+impl DeckMixProject {
+    /// As a deck of an otherwise empty project.
+    pub fn to_deck(&self) -> DeckProject {
+        DeckProject {
+            level: self.level,
+            bus: self.bus,
+            solo: self.solo,
+            bypassed: self.bypassed,
+            transform: self.transform,
+            blend_mode: self.blend_mode,
+            effects: self.effects.clone(),
+            package: self.package.clone(),
+            lfos: self.lfos.clone(),
+            mod_routes: self.mod_routes.clone(),
+            ..Default::default()
+        }
+    }
+
+    pub fn from_deck(deck: &DeckProject) -> Self {
+        Self {
+            level: deck.level,
+            bus: deck.bus,
+            solo: deck.solo,
+            bypassed: deck.bypassed,
+            transform: deck.transform,
+            blend_mode: deck.blend_mode,
+            effects: deck.effects.clone(),
+            package: deck.package.clone(),
+            lfos: deck.lfos.clone(),
+            mod_routes: deck.mod_routes.clone(),
+        }
+    }
+}
+
+/// The part of the mix a snapshot recalls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotScopeProject {
+    #[serde(default = "all_decks")]
+    pub decks: [bool; 4],
+    #[serde(default = "yes")]
+    pub mix: bool,
+    #[serde(default = "yes")]
+    pub motion: bool,
+    #[serde(default = "yes")]
+    pub effects: bool,
+    #[serde(default = "yes")]
+    pub modulation: bool,
+    #[serde(default = "yes")]
+    pub master: bool,
+}
+
+fn all_decks() -> [bool; 4] {
+    [true; 4]
+}
+
+impl Default for SnapshotScopeProject {
+    fn default() -> Self {
+        Self {
+            decks: all_decks(),
+            mix: true,
+            motion: true,
+            effects: true,
+            modulation: true,
+            master: true,
+        }
+    }
+}
+
+impl SnapshotProject {
+    /// The same mix as a project of its own, which is also how it is checked:
+    /// a stored mix is held to the ranges of a saved one.
+    pub fn to_project(&self) -> ProjectFile {
+        ProjectFile {
+            settings: ProjectSettings {
+                crossfader: self.crossfader,
+                equal_power: self.equal_power,
+                master_opacity: self.master_opacity,
+                layer_order: self.layer_order,
+                pinned_deck: self.pinned_deck,
+                master_effects: self.master_effects.clone(),
+                master_modulation: self.master_modulation.clone(),
+                ..Default::default()
+            },
+            decks: self.decks.iter().map(DeckMixProject::to_deck).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn valid(&self) -> bool {
+        let mut order = self.layer_order;
+        order.sort_unstable();
+        self.id > 0
+            && self.name.len() <= 256
+            && order == [0, 1, 2, 3]
+            && self.pinned_deck.is_none_or(|deck| deck < 4)
+            && self.to_project().validate().is_ok()
     }
 }
 
@@ -1742,6 +1956,40 @@ pub struct GeneratorProject {
     pub trace_length: f32,
     pub trace_speed: f32,
     pub trace_spread: f32,
+    pub flow_speed: f32,
+    pub glow: f32,
+    pub kaleidoscope: f32,
+    pub palette: f32,
+    pub beat_pulse: f32,
+    pub tempo_sync: bool,
+    /// Empty while none is in use.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub modulators: Vec<GeneratorModulatorProject>,
+}
+
+/// Moves one generator control. `source` is an open string like `pattern`:
+/// one from a newer build loads as switched off.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeneratorModulatorProject {
+    pub source: String,
+    pub target: u8,
+    pub amount: f32,
+    pub beats: f32,
+}
+
+/// A generator look the operator kept.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeneratorLookProject {
+    pub id: u64,
+    pub name: String,
+    pub settings: GeneratorProject,
+}
+
+impl GeneratorProject {
+    /// Everything else is brought into range when it is loaded.
+    fn valid(&self) -> bool {
+        !self.resolution.contains(&0) && self.fps > 0 && self.modulators.len() <= 16
+    }
 }
 
 impl Default for GeneratorProject {
@@ -1798,6 +2046,13 @@ impl Default for GeneratorProject {
             trace_length: 1.0,
             trace_speed: 0.0,
             trace_spread: 0.0,
+            flow_speed: 0.35,
+            glow: 0.0,
+            kaleidoscope: 1.0,
+            palette: 0.0,
+            beat_pulse: 0.0,
+            tempo_sync: false,
+            modulators: Vec::new(),
         }
     }
 }
@@ -1850,27 +2105,83 @@ pub enum ControlTargetProject {
     MasterBlackout,
     MasterFreeze,
     TapTempo,
-    DeckLevel { deck: u8 },
-    DeckPlay { deck: u8 },
-    DeckFreeze { deck: u8 },
-    DeckSpeed { deck: u8 },
-    DeckSelect { deck: u8 },
-    DeckRestart { deck: u8 },
-    ClipLaunch { deck: u8, slot: u8 },
-    SceneLaunch { slot: u8 },
-    EffectParameter { deck: u8, effect: u8, parameter: u8 },
-    LfoParameter { deck: u8, lfo: u8, parameter: u8 },
-    ModRouteParameter { deck: u8, route: u8, parameter: u8 },
-    GeneratorParameter { deck: u8, parameter: u8 },
-    DeckEffectParameter { deck: u8, parameter_key: u64 },
-    MasterEffectParameter { slot: u8, parameter_key: u64 },
-    DeckMute { deck: u8 },
-    DeckPin { deck: u8 },
-    DeckLayerTop { deck: u8 },
-    DeckLayerUp { deck: u8 },
-    DeckLayerDown { deck: u8 },
+    DeckLevel {
+        deck: u8,
+    },
+    DeckPlay {
+        deck: u8,
+    },
+    DeckFreeze {
+        deck: u8,
+    },
+    DeckSpeed {
+        deck: u8,
+    },
+    DeckSelect {
+        deck: u8,
+    },
+    DeckRestart {
+        deck: u8,
+    },
+    ClipLaunch {
+        deck: u8,
+        slot: u8,
+    },
+    SceneLaunch {
+        slot: u8,
+    },
+    EffectParameter {
+        deck: u8,
+        effect: u8,
+        parameter: u8,
+    },
+    LfoParameter {
+        deck: u8,
+        lfo: u8,
+        parameter: u8,
+    },
+    ModRouteParameter {
+        deck: u8,
+        route: u8,
+        parameter: u8,
+    },
+    GeneratorParameter {
+        deck: u8,
+        parameter: u8,
+    },
+    DeckEffectParameter {
+        deck: u8,
+        parameter_key: u64,
+    },
+    MasterEffectParameter {
+        slot: u8,
+        parameter_key: u64,
+    },
+    DeckMute {
+        deck: u8,
+    },
+    DeckPin {
+        deck: u8,
+    },
+    DeckLayerTop {
+        deck: u8,
+    },
+    DeckLayerUp {
+        deck: u8,
+    },
+    DeckLayerDown {
+        deck: u8,
+    },
     LayerReset,
-    UiButton { key: u64 },
+    UiButton {
+        key: u64,
+    },
+    Cue {
+        control: virtual_core::cue::CueControl,
+    },
+    SnapshotRecall {
+        index: u8,
+    },
 }
 
 impl Default for EffectProject {
@@ -2065,7 +2376,7 @@ pub fn migrate_sequence_model(project: &mut ProjectFile) {
     }
 }
 
-fn media_paths(project: &mut ProjectFile) -> impl Iterator<Item = &mut PathBuf> {
+pub(crate) fn media_paths(project: &mut ProjectFile) -> impl Iterator<Item = &mut PathBuf> {
     project
         .decks
         .iter_mut()
@@ -2233,6 +2544,8 @@ mod tests {
             gain_cb: 0,
             fade_in: 0,
             fade_out: 0,
+            look: Default::default(),
+            transition: None,
             enabled: true,
         };
         let mut project = ProjectFile::default();

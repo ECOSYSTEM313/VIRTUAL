@@ -9,6 +9,7 @@ pub mod audio_visual;
 pub mod automation;
 pub mod clock;
 pub mod control;
+pub mod cue;
 pub mod media_time;
 pub mod midi_clock;
 pub mod projection;
@@ -44,3 +45,6 @@ pub use tempo::{Quantization, TapTempo, TempoClock};
 
 pub mod sequence;
 pub mod sequence_audio;
+pub mod sequence_look;
+/// Snapshots that can be recalled from a controller, by their place in the list.
+pub const MAPPED_SNAPSHOTS: u8 = 32;

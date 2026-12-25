@@ -227,6 +227,8 @@ impl Fixture {
                 gain_cb: 0,
                 fade_in: 0,
                 fade_out: 0,
+                look: Default::default(),
+                transition: None,
                 enabled: true,
             };
             let base = index as u64 * 10 + 1;
@@ -241,6 +243,32 @@ impl Fixture {
             ));
         }
         fixture.state.session_editor.frame = 130;
+        // A picture with a look, and a cut with a transition, on the timeline.
+        let sequence = &mut fixture.state.sequence;
+        for clip in &mut sequence.clips {
+            match clip.id {
+                1 => (clip.duration, clip.fade_in) = (168, 24),
+                21 => clip.source_in = 30,
+                11 => {
+                    use virtual_core::sequence_look::LookParam;
+                    for (frame, value) in [(0, 0.0), (20, 1.0), (55, 0.9), (79, 0.2)] {
+                        clip.look.entry(LookParam::Opacity).set_key(frame, value);
+                    }
+                    clip.look.set(LookParam::Scale, 0, 0.6);
+                    clip.look.set(LookParam::Saturation, 0, 1.6);
+                }
+                _ => {}
+            }
+        }
+        sequence
+            .set_transition(
+                21,
+                virtual_core::sequence_look::TransitionKind::Dissolve,
+                30,
+                &|_| None,
+            )
+            .unwrap();
+        fixture.state.session_editor.selection = vec![11, 12];
         let mut automation = virtual_core::ClipAutomation::default();
         let level = automation
             .lane_for(ControlTarget::DeckLevel(0), 0.2)
@@ -259,7 +287,99 @@ impl Fixture {
             slot: 0,
         };
         assert!(fixture.clips.set_automation(address, automation));
+        fixture.add_cues();
         fixture
+    }
+
+    /// A show order part-way through: one cue fired, the next standing by, and
+    /// one that cannot work because its clip is offline.
+    fn add_cues(&mut self) {
+        use virtual_core::cue::{CueAction, CueControl, CueList, CueStart};
+        let look = crate::mix::Mix::capture(&self.state, &self.mixer);
+        let mut quiet = look.clone();
+        quiet.master.crossfader = 0.0;
+        quiet.decks[1].level = 0.1;
+        let snapshots = [("House open", look), ("Drop", quiet)]
+            .into_iter()
+            .zip(1..)
+            .map(|((name, mix), id)| crate::mix::Snapshot {
+                id,
+                name: name.to_owned(),
+                scope: Default::default(),
+                mix,
+            })
+            .collect();
+        let mut list = CueList::default();
+        for (name, notes, start, fade, follow, at_frame, action) in [
+            (
+                "Doors",
+                "",
+                CueStart::Immediate,
+                0.0,
+                None,
+                None,
+                CueAction::Snapshot { id: 1 },
+            ),
+            (
+                "Intro build",
+                "Wait for the singer to reach the riser",
+                CueStart::Bar,
+                4.0,
+                Some(8.0),
+                None,
+                CueAction::Snapshot { id: 2 },
+            ),
+            (
+                "Drop",
+                "",
+                CueStart::Beat,
+                0.0,
+                None,
+                None,
+                CueAction::LaunchScene { slot: 1 },
+            ),
+            (
+                "Lost take",
+                "",
+                CueStart::Immediate,
+                0.0,
+                None,
+                None,
+                CueAction::LaunchClip { deck: 1, slot: 7 },
+            ),
+            (
+                "Film",
+                "",
+                CueStart::Immediate,
+                0.0,
+                None,
+                None,
+                CueAction::TimelinePlay { from: Some(0) },
+            ),
+            (
+                "Film ends",
+                "",
+                CueStart::Immediate,
+                0.0,
+                None,
+                Some(400),
+                CueAction::TimelineStop,
+            ),
+        ] {
+            let id = list.insert(None).unwrap();
+            let cue = list.cues.iter_mut().find(|cue| cue.id == id).unwrap();
+            cue.name = name.to_owned();
+            cue.notes = notes.to_owned();
+            (cue.start, cue.fade, cue.follow, cue.at_frame) = (start, fade, follow, at_frame);
+            cue.actions = vec![action];
+        }
+        self.state.cues = cues::CueState::new(list, snapshots);
+        let cues = &mut self.state.cues;
+        let clock = TempoClock::new(128.0, 4);
+        cues.runner
+            .control(CueControl::Go, &cues.list, clock, 1.0)
+            .unwrap();
+        assert_eq!(cues.runner.tick(&cues.list, clock, 1.0, None), [1]);
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) -> Vec<UiAction> {
@@ -403,7 +523,7 @@ const SIZES: [[f32; 2]; 3] = [[1024.0, 640.0], [1280.0, 720.0], [1728.0, 1080.0]
 
 /// Every screen worth looking at, as a name and the change that opens it.
 #[allow(clippy::type_complexity)]
-const SCREENS: [(&str, fn(&mut UiState)); 10] = [
+const SCREENS: [(&str, fn(&mut UiState)); 14] = [
     ("performance", |_| {}),
     ("clip", |state| state.inspector = InspectorTab::Clip),
     ("effects", |state| {
@@ -416,6 +536,27 @@ const SCREENS: [(&str, fn(&mut UiState)); 10] = [
     ("all-decks", |state| state.inspect_all_decks = true),
     ("show-mode", |state| state.show_mode = true),
     ("session", |state| state.workspace = Workspace::Session),
+    ("edit-clip", |state| {
+        state.workspace = Workspace::Session;
+        state.session_editor.clip_tab = true;
+        state.session_editor.clip_tab_source = state.media_pool.selected;
+    }),
+    ("cues", |state| state.workspace = Workspace::Cues),
+    ("show-check", |state| {
+        state.preflight = preflight::PreflightState::new(
+            [
+                ("Blackout tried", Some(1_700_000_000)),
+                ("Controllers tried", None),
+            ]
+            .map(|(text, signed)| virtual_io::ChecklistItemProject {
+                text: text.to_owned(),
+                signed,
+            })
+            .to_vec(),
+        );
+        state.preflight.open = true;
+    }),
+    ("armed", |state| state.session_editor.armed = true),
     ("audio", |state| state.workspace = Workspace::Audio),
     ("setup", |state| state.workspace = Workspace::Setup),
 ];
@@ -459,6 +600,19 @@ fn ui_snapshots() {
             render(&gpu, &folder, name, size, open);
         }
     }
+    for size in SIZES {
+        for (name, look) in [("generator", 3), ("generator-lines", 14)] {
+            if !wanted(&format!("{name}-{}x{}", size[0], size[1])) {
+                continue;
+            }
+            let ctx = context();
+            let mut fixture = Fixture::show(&ctx);
+            let settings = virtual_generate::LOOKS[look].settings(&Default::default());
+            generate(&mut fixture, settings);
+            fixture.state.generator_studio.finish_previews(&ctx);
+            write(&gpu, &folder, name, &ctx, &mut fixture, size);
+        }
+    }
     let ctx = context();
     let mut empty = Fixture::empty();
     write(&gpu, &folder, "first-launch", &ctx, &mut empty, SIZES[1]);
@@ -474,6 +628,44 @@ fn render(gpu: &Offscreen, folder: &Path, name: &str, size: [f32; 2], open: fn(&
     write(gpu, folder, name, &ctx, &mut fixture, size);
 }
 
+/// Whether `VIRTUAL_SNAPSHOT_ONLY`, a comma-separated list of name parts,
+/// leaves this screen in.
+fn wanted(name: &str) -> bool {
+    std::env::var("VIRTUAL_SNAPSHOT_ONLY")
+        .map_or(true, |only| only.split(',').any(|part| name.contains(part)))
+}
+
+/// Puts a generator on deck A, which opens its window.
+fn generate(fixture: &mut Fixture, settings: virtual_generate::GeneratorSettings) {
+    fixture.mixer.connect_generator(DeckId::ALL[0], settings);
+}
+
+#[test]
+fn generator_windows_draw_every_pattern_without_touching_it() {
+    use virtual_generate::{GeneratorSettings, RecursivePattern, surprise};
+    let ctx = context();
+    let mut fixture = Fixture::show(&ctx);
+    for (index, pattern) in RecursivePattern::ALL.into_iter().enumerate() {
+        // Uneven values, which a careless control would round.
+        let settings = GeneratorSettings {
+            pattern,
+            ..surprise(&GeneratorSettings::default(), index as u64)
+        };
+        generate(&mut fixture, settings.clone());
+        for size in SIZES {
+            fixture.state.show_mode = index % 2 == 1;
+            let (_, actions) = fixture.frame(&ctx, size, Vec::new());
+            assert!(actions.is_empty(), "{pattern:?} acted: {actions:?}");
+        }
+        assert!(fixture.state.generator_windows[0]);
+        let state = &fixture.mixer.deck(DeckId::ALL[0]).state;
+        assert!(
+            matches!(state, virtual_media::DeckState::Generator(now) if *now == settings),
+            "{pattern:?}"
+        );
+    }
+}
+
 fn write(
     gpu: &Offscreen,
     folder: &Path,
@@ -483,9 +675,7 @@ fn write(
     size: [f32; 2],
 ) {
     let name = format!("{name}-{}x{}", size[0], size[1]);
-    if std::env::var("VIRTUAL_SNAPSHOT_ONLY")
-        .is_ok_and(|only| !only.split(',').any(|part| name.contains(part)))
-    {
+    if !wanted(&name) {
         return;
     }
     let mut renderer =
@@ -686,5 +876,45 @@ fn mapped_presses_reach_buttons_on_pages_that_are_not_showing() {
         assert_eq!(ejected, 1, "screen {screen}: {actions:?}");
         let (_, again) = fixture.frame(&ctx, SIZES[1], Vec::new());
         assert!(again.is_empty(), "screen {screen} repeated {again:?}");
+    }
+}
+
+/// Drawing a control must not look like a hand on it: a fade gives way to any
+/// fader that moves, and sliders write back the value they display.
+#[test]
+fn a_running_fade_survives_every_screen_being_drawn() {
+    use crate::mix::{Fade, Mix};
+    for (name, open) in SCREENS {
+        let ctx = context();
+        let mut fixture = Fixture::show(&ctx);
+        open(&mut fixture.state);
+        let current = Mix::capture(&fixture.state, &fixture.mixer);
+        let mut target = current.clone();
+        target.master.crossfader = 0.913_37;
+        target.master.opacity = 0.123_45;
+        for deck in &mut target.decks {
+            deck.level = 0.777_77;
+            deck.transform.scale = 1.234_56;
+            deck.transform.rotation = 0.345_67;
+            deck.transform.position = [0.111_11, -0.222_22];
+            deck.effects.hue = 0.333_33;
+            deck.effects.gamma = 1.456_78;
+            deck.effects.pixelate = 0.271_83;
+            deck.lfos.lanes[0].enabled = true;
+            deck.lfos.lanes[0].depth = 0.654_32;
+            deck.lfos.lanes[0].offset = 0.123_45;
+        }
+        let mut fade = Fade::new(name.to_owned(), &current, target.clone(), 1.0);
+        let mut mix = fade.begin();
+        let mut arrived = false;
+        for _ in 0..8 {
+            mix.apply(&mut fixture.state, &mut fixture.mixer);
+            fixture.frame(&ctx, SIZES[1], Vec::new());
+            let drawn = Mix::capture(&fixture.state, &fixture.mixer);
+            assert_eq!(mix.changes(&drawn), Vec::<String>::new(), "{name}");
+            (mix, arrived) = fade.step(&drawn, 0.137);
+        }
+        assert!(arrived);
+        assert_eq!(mix, target, "{name}");
     }
 }

@@ -108,6 +108,10 @@ The current source tree includes:
 - A scrollable, stage-oriented operator UI with live program/audio/MIDI/OSC
   status, top-level blackout/freeze controls, deck accents and explicit
   selected/queued/active clip states.
+- A cue list with timed, beat, bar and timeline starts, mix snapshots with
+  partial recall and fades, rehearsal, and a large next-cue strip in Show Mode.
+- A show check with crew sign-off, and show packs that carry a show and its
+  media to another machine.
 - An always-visible rig preflight rail plus a transient Show Mode that protects
   setup, media management and structural editors while keeping performance
   controls, compact master-effect identity/bypass/wet cards and deck effects
@@ -348,7 +352,7 @@ Output Image** in Blender's VIRTUAL Video Stream panel. See
 | `virtual-graph` | Typed node contracts, validation, plan compilation, transient resource scheduling and graph transactions. |
 | `virtual-hap-sys` | Pinned Vidvox HAP C reference source and raw bindings. |
 | `virtual-hap` | Bounded safe HAP decode to GPU-native BC planes. |
-| `virtual-generate` | Recursive 2D/3D geometry generators and their CPU rasterizer. No GPU or UI. See [generators](docs/GENERATORS.md). |
+| `virtual-generate` | Procedural pictures (shapes, sound, scenes and fields), their looks and modulators, drawn on the CPU. No GPU or UI. See [generators](docs/GENERATORS.md). |
 | `virtual-media` | Demux, codec dispatch, frame queues and scheduling. |
 | `virtual-render` | wgpu device, surface, render passes. Knows nothing about winit or egui. |
 | `virtual-io` | Versioned project persistence plus bounded native MIDI and audio input adapters. |

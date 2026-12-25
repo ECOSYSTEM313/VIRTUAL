@@ -1,6 +1,7 @@
 //! Renderer-neutral geometry output and the generation entry point.
 
 use crate::math::{Vec3, hsl_to_rgb};
+use crate::palette::GRADIENTS;
 use crate::patterns;
 use crate::settings::{ColorMode, Dimension, GeneratorSettings, RecursivePattern};
 use crate::turtle::{Builder, MAX_SEGMENTS};
@@ -40,6 +41,8 @@ pub struct Segment {
     /// Arc-length start/end and stable path phase.
     pub trace: [f32; 3],
     pub echo: u32,
+    /// Brightness, 1 for the fixed shapes.
+    pub level: f32,
 }
 
 /// Engine-level inputs: normalised controls already mapped to pattern units.
@@ -170,6 +173,8 @@ pub struct Palette {
     pub time: f32,
     pub color_speed: f32,
     pub audio: AudioBands,
+    /// Index into [`GRADIENTS`]; 0 sweeps the hue.
+    pub gradient: usize,
 }
 
 impl Palette {
@@ -182,6 +187,7 @@ impl Palette {
             time,
             color_speed: settings.color_speed,
             audio: audio.scaled(settings.audio_amount),
+            gradient: settings.palette.round() as usize,
         }
     }
 
@@ -190,24 +196,53 @@ impl Palette {
             + t * self.hue_range
             + self.time * self.color_speed * 0.04
             + self.audio.high * 0.15;
-        hsl_to_rgb(
-            hue.rem_euclid(1.0),
-            (self.saturation + self.audio.mid * 0.35).clamp(0.0, 1.0),
-            (self.lightness + self.audio.bass * 0.35).clamp(0.0, 1.0),
-        )
+        let saturation = (self.saturation + self.audio.mid * 0.35).clamp(0.0, 1.0);
+        let lightness = (self.lightness + self.audio.bass * 0.35).clamp(0.0, 1.0);
+        match GRADIENTS.get(self.gradient) {
+            Some(gradient) if self.gradient > 0 => {
+                // The same three controls, measured from their defaults, so
+                // a ramp starts out as drawn. Range goes further here: a
+                // ramp's ends are closer together than two hues.
+                let position = hue - 0.55 + t * self.hue_range * 0.9;
+                let color = gradient.sample(position);
+                let gray = color[0] * 0.3 + color[1] * 0.59 + color[2] * 0.11;
+                color.map(|channel| {
+                    let vivid = gray + (channel - gray) * (saturation / 0.65);
+                    (vivid.max(0.0) * lightness / 0.45).min(2.0)
+                })
+            }
+            _ => hsl_to_rgb(hue.rem_euclid(1.0), saturation, lightness),
+        }
     }
 }
 
-/// Generates a pattern. Never allocates more than `params.budget` segments.
+pub(crate) fn echo_copies(control: f32) -> usize {
+    control.round().clamp(1.0, 24.0) as usize
+}
+
+/// Generates a fixed shape; other patterns move and have no single geometry,
+/// so they come back empty. Never allocates more than `params.budget` segments.
 pub fn generate(params: &GeometryParams) -> Geometry {
-    let copies = params.echo_copies.round().clamp(1.0, 24.0) as usize;
+    let copies = echo_copies(params.echo_copies);
     let budget = params.budget.min(MAX_SEGMENTS) / copies;
     let requested_depth = patterns::requested_depth(params.pattern, params.levels);
     let depth = patterns::effective_depth(params, requested_depth, budget as u64);
     let mut out = Builder::new(budget, patterns::estimate(params, depth));
     patterns::build(params, depth, &mut out);
     let truncated = out.truncated;
-    let mut segments = out.segments;
+    finish(params, out.segments, requested_depth, depth, truncated)
+}
+
+/// Traces, echoes, colours and frames base segments. `params.budget` must
+/// already allow for the echoes.
+pub(crate) fn finish(
+    params: &GeometryParams,
+    mut segments: Vec<Segment>,
+    requested_depth: u32,
+    depth: u32,
+    truncated: bool,
+) -> Geometry {
+    let copies = echo_copies(params.echo_copies);
 
     // Preserve continuous paths before color/reveal ordering changes them.
     let mut first = 0;
@@ -258,9 +293,15 @@ pub fn generate(params: &GeometryParams) -> Geometry {
             segment.end.z = 0.0;
         }
     }
-    let (center, radius) = bounds(&segments);
-    match params.pattern.color_mode() {
-        ColorMode::Depth => {}
+    let mode = params.pattern.color_mode();
+    let (center, radius) = if mode == ColorMode::Scene {
+        // A scene is composed for the frame, so nothing may refit it.
+        (Vec3::ZERO, 1.0)
+    } else {
+        bounds(&segments)
+    };
+    match mode {
+        ColorMode::Depth | ColorMode::Scene => {}
         ColorMode::Path => {
             let count = segments.len().max(1) as f32;
             for (index, segment) in segments.iter_mut().enumerate() {
@@ -275,7 +316,7 @@ pub fn generate(params: &GeometryParams) -> Geometry {
             }
         }
     }
-    if params.pattern.color_mode() != ColorMode::Path {
+    if !matches!(mode, ColorMode::Path | ColorMode::Scene) {
         // Reveal order: trunk → tips, or centre → edge. Stable, so ties keep
         // their deterministic generation order.
         segments.sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -322,6 +363,10 @@ fn bounds(segments: &[Segment]) -> (Vec3, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shapes() -> impl Iterator<Item = RecursivePattern> {
+        RecursivePattern::ALL.into_iter().filter(|p| p.is_shape())
+    }
 
     fn params(pattern: RecursivePattern) -> GeometryParams {
         GeometryParams::from_settings(
@@ -385,7 +430,7 @@ mod tests {
 
     #[test]
     fn every_pattern_generates_finite_bounded_geometry() {
-        for pattern in RecursivePattern::ALL {
+        for pattern in shapes() {
             for depth in [0.0, 0.6, 1.0] {
                 let mut p = params(pattern);
                 p.levels = GeneratorSettings {
@@ -414,7 +459,7 @@ mod tests {
 
     #[test]
     fn planar_patterns_have_zero_z_and_flatten_forces_it() {
-        for pattern in RecursivePattern::ALL {
+        for pattern in shapes() {
             let geometry = generate(&params(pattern));
             if pattern.dimension() == Dimension::Planar {
                 assert!(geometry.is_planar(), "{} left the plane", pattern.label());
@@ -469,7 +514,7 @@ mod tests {
 
     #[test]
     fn seeded_randomness_is_repeatable() {
-        for pattern in RecursivePattern::ALL {
+        for pattern in shapes() {
             let mut p = params(pattern);
             p.randomness = 0.8;
             p.seed = 42;
@@ -484,7 +529,7 @@ mod tests {
 
     #[test]
     fn heavy_settings_respect_a_small_budget() {
-        for pattern in RecursivePattern::ALL {
+        for pattern in shapes() {
             let mut p = params(pattern);
             p.levels = 11;
             p.spread = 1.0;

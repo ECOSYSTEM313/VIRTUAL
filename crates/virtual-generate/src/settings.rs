@@ -1,6 +1,9 @@
 //! Pattern catalogue and the operator-facing generator settings.
 
-/// Every recursive pattern. Ids are persisted in project files; never
+use crate::modulate::{MODULATORS, Modulator};
+use crate::palette::GRADIENTS;
+
+/// Every pattern a generator can draw. Ids are persisted in project files; never
 /// rename one, only add.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum RecursivePattern {
@@ -28,6 +31,21 @@ pub enum RecursivePattern {
     Lissajous,
     SphericalWeave,
     MobiusRibbon,
+    SpectrumBars,
+    SpectrumRing,
+    Oscilloscope,
+    SpectrumTerrain,
+    Wormhole,
+    Starfield,
+    Plexus,
+    Phyllotaxis,
+    FlowField,
+    StrangeAttractor,
+    Plasma,
+    Liquid,
+    JuliaSet,
+    Cells,
+    ReactionDiffusion,
 }
 
 /// Whether a pattern is drawn in the XY plane or occupies 3D space.
@@ -48,10 +66,48 @@ pub enum ColorMode {
     Path,
     /// Distance from the pattern centre. Reveal grows outward.
     Radial,
+    /// The moving scene or field chooses its own colours.
+    Scene,
+}
+
+/// How a pattern is made, which decides the controls that matter for it and
+/// where it sits in the gallery.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Family {
+    /// Draws the live sound.
+    Audio,
+    /// Lines and particles that move by themselves.
+    Motion,
+    /// Fills the whole frame, computed per pixel.
+    Field,
+    /// Fixed 2D line geometry.
+    Planar,
+    /// Fixed 3D line geometry.
+    Spatial,
+}
+
+impl Family {
+    pub const ALL: [Self; 5] = [
+        Self::Audio,
+        Self::Motion,
+        Self::Field,
+        Self::Planar,
+        Self::Spatial,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Audio => "Sound",
+            Self::Motion => "Motion",
+            Self::Field => "Fields",
+            Self::Planar => "2D shapes",
+            Self::Spatial => "3D shapes",
+        }
+    }
 }
 
 impl RecursivePattern {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 38] = [
         Self::FractalTree,
         Self::RecursiveSpiral,
         Self::Mandala,
@@ -75,6 +131,21 @@ impl RecursivePattern {
         Self::Lissajous,
         Self::SphericalWeave,
         Self::MobiusRibbon,
+        Self::SpectrumBars,
+        Self::SpectrumRing,
+        Self::Oscilloscope,
+        Self::SpectrumTerrain,
+        Self::Wormhole,
+        Self::Starfield,
+        Self::Plexus,
+        Self::Phyllotaxis,
+        Self::FlowField,
+        Self::StrangeAttractor,
+        Self::Plasma,
+        Self::Liquid,
+        Self::JuliaSet,
+        Self::Cells,
+        Self::ReactionDiffusion,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -102,6 +173,21 @@ impl RecursivePattern {
             Self::Lissajous => "lissajous",
             Self::SphericalWeave => "spherical_weave",
             Self::MobiusRibbon => "mobius_ribbon",
+            Self::SpectrumBars => "spectrum_bars",
+            Self::SpectrumRing => "spectrum_ring",
+            Self::Oscilloscope => "oscilloscope",
+            Self::SpectrumTerrain => "spectrum_terrain",
+            Self::Wormhole => "wormhole",
+            Self::Starfield => "starfield",
+            Self::Plexus => "plexus",
+            Self::Phyllotaxis => "phyllotaxis",
+            Self::FlowField => "flow_field",
+            Self::StrangeAttractor => "strange_attractor",
+            Self::Plasma => "plasma",
+            Self::Liquid => "liquid",
+            Self::JuliaSet => "julia_set",
+            Self::Cells => "cells",
+            Self::ReactionDiffusion => "reaction_diffusion",
         }
     }
 
@@ -134,6 +220,21 @@ impl RecursivePattern {
             Self::Lissajous => "Lissajous",
             Self::SphericalWeave => "Spherical Weave",
             Self::MobiusRibbon => "Möbius Ribbon",
+            Self::SpectrumBars => "Spectrum Bars",
+            Self::SpectrumRing => "Spectrum Ring",
+            Self::Oscilloscope => "Oscilloscope",
+            Self::SpectrumTerrain => "Spectrum Terrain",
+            Self::Wormhole => "Wormhole",
+            Self::Starfield => "Starfield",
+            Self::Plexus => "Plexus",
+            Self::Phyllotaxis => "Phyllotaxis",
+            Self::FlowField => "Flow Field",
+            Self::StrangeAttractor => "Strange Attractor",
+            Self::Plasma => "Plasma",
+            Self::Liquid => "Liquid",
+            Self::JuliaSet => "Julia Set",
+            Self::Cells => "Cells",
+            Self::ReactionDiffusion => "Reaction Diffusion",
         }
     }
 
@@ -163,12 +264,56 @@ impl RecursivePattern {
             Self::Lissajous => "Spread: frequency ratio · Twist: phase",
             Self::SphericalWeave => "Spread: windings · Twist: latitude sweep",
             Self::MobiusRibbon => "Spread: half twists · Twist: ribbon width",
+            Self::SpectrumBars => {
+                "Depth: number of bars · Spread: bar width · Twist: mirrors the bars about the middle"
+            }
+            Self::SpectrumRing => "Depth: number of rays · Spread: inner circle · Twist: swirl",
+            Self::Oscilloscope => "Spread: stacked copies · Twist: bends the line into a ring",
+            Self::SpectrumTerrain => {
+                "Depth: number of ridges · Spread: how high sound lifts them · Twist: hills that stay in silence"
+            }
+            Self::Wormhole => {
+                "Depth: number of rings · Spread: bends · Twist: rotation along the tunnel · Symmetry: sides"
+            }
+            Self::Starfield => "Depth: number of stars · Spread: streak length · Twist: swirl",
+            Self::Plexus => {
+                "Depth: number of points · Spread: reach of the links · Twist: how far points wander"
+            }
+            Self::Phyllotaxis => {
+                "Depth: number of florets · Spread: floret size · Twist: divergence angle"
+            }
+            Self::FlowField => {
+                "Depth: number of particles · Spread: size of the currents · Twist: sideways drift. Best with trails"
+            }
+            Self::StrangeAttractor => {
+                "Depth: length of the thread · Spread: which of four attractors · Twist: its parameter"
+            }
+            Self::Plasma => {
+                "Depth: detail · Spread: size of the shapes · Twist: how strongly they fold"
+            }
+            Self::Liquid => "Depth: number of drops · Spread: drop size · Twist: outline contrast",
+            Self::JuliaSet => "Depth: detail · Spread: shape · Twist: starting point of the morph",
+            Self::Cells => {
+                "Depth: number of cells · Spread: wall thickness · Twist: how far cells wander"
+            }
+            Self::ReactionDiffusion => "Spread and Twist: spots, worms or mazes · Depth: fineness",
         }
     }
 
     pub const fn dimension(self) -> Dimension {
         match self {
-            Self::RoseCurve
+            Self::SpectrumBars
+            | Self::SpectrumRing
+            | Self::Oscilloscope
+            | Self::Wormhole
+            | Self::Starfield
+            | Self::FlowField
+            | Self::Plasma
+            | Self::Liquid
+            | Self::JuliaSet
+            | Self::Cells
+            | Self::ReactionDiffusion
+            | Self::RoseCurve
             | Self::Lissajous
             | Self::Spirograph
             | Self::KochSnowflake
@@ -178,7 +323,11 @@ impl RecursivePattern {
             | Self::HilbertCurve
             | Self::HTree
             | Self::PythagorasTree => Dimension::Planar,
-            Self::SphericalWeave
+            Self::SpectrumTerrain
+            | Self::Plexus
+            | Self::Phyllotaxis
+            | Self::StrangeAttractor
+            | Self::SphericalWeave
             | Self::MobiusRibbon
             | Self::ChebyshevCurve
             | Self::PolynomialContours
@@ -196,6 +345,21 @@ impl RecursivePattern {
 
     pub const fn color_mode(self) -> ColorMode {
         match self {
+            Self::SpectrumBars
+            | Self::SpectrumRing
+            | Self::Oscilloscope
+            | Self::SpectrumTerrain
+            | Self::Wormhole
+            | Self::Starfield
+            | Self::Plexus
+            | Self::Phyllotaxis
+            | Self::FlowField
+            | Self::StrangeAttractor
+            | Self::Plasma
+            | Self::Liquid
+            | Self::JuliaSet
+            | Self::Cells
+            | Self::ReactionDiffusion => ColorMode::Scene,
             Self::RoseCurve | Self::Lissajous => ColorMode::Path,
             Self::SphericalWeave
             | Self::MobiusRibbon
@@ -221,17 +385,51 @@ impl RecursivePattern {
         }
     }
 
+    pub const fn family(self) -> Family {
+        match self {
+            Self::SpectrumBars
+            | Self::SpectrumRing
+            | Self::Oscilloscope
+            | Self::SpectrumTerrain => Family::Audio,
+            Self::Wormhole
+            | Self::Starfield
+            | Self::Plexus
+            | Self::Phyllotaxis
+            | Self::FlowField
+            | Self::StrangeAttractor => Family::Motion,
+            Self::Plasma
+            | Self::Liquid
+            | Self::JuliaSet
+            | Self::Cells
+            | Self::ReactionDiffusion => Family::Field,
+            _ => match self.dimension() {
+                Dimension::Planar => Family::Planar,
+                Dimension::Spatial => Family::Spatial,
+            },
+        }
+    }
+
+    /// Fixed line geometry, rebuilt only when a shape control changes.
+    pub const fn is_shape(self) -> bool {
+        matches!(self.family(), Family::Planar | Family::Spatial)
+    }
+
+    pub const fn is_field(self) -> bool {
+        matches!(self.family(), Family::Field)
+    }
+
     /// Whether live audio changes this pattern's geometry (not only colour).
     pub const fn audio_shapes_geometry(self) -> bool {
-        matches!(
-            self,
-            Self::FractalTree
-                | Self::RecursiveSpiral
-                | Self::Mandala
-                | Self::KochSnowflake
-                | Self::RecursiveWeb
-                | Self::GeodesicSphere
-        )
+        !self.is_shape()
+            || matches!(
+                self,
+                Self::FractalTree
+                    | Self::RecursiveSpiral
+                    | Self::Mandala
+                    | Self::KochSnowflake
+                    | Self::RecursiveWeb
+                    | Self::GeodesicSphere
+            )
     }
 }
 
@@ -315,6 +513,21 @@ pub struct GeneratorSettings {
     pub trace_length: f32,
     pub trace_speed: f32,
     pub trace_spread: f32,
+
+    // Movement in time, and the finish over any pattern.
+    /// How fast moving scenes and fields evolve; 0 holds them still.
+    pub flow_speed: f32,
+    /// Light that bleeds out of bright parts.
+    pub glow: f32,
+    /// Mirrored wedges around the centre; 1 is off.
+    pub kaleidoscope: f32,
+    /// Index into [`crate::GRADIENTS`]; 0 colours by hue instead.
+    pub palette: f32,
+    /// Swells and brightens on every beat.
+    pub beat_pulse: f32,
+    /// Snaps rotation, growth, tracing and flow to musical lengths.
+    pub tempo_sync: bool,
+    pub modulators: [Modulator; MODULATORS],
 }
 
 impl Default for GeneratorSettings {
@@ -369,6 +582,13 @@ impl Default for GeneratorSettings {
             trace_length: 1.0,
             trace_speed: 0.0,
             trace_spread: 0.0,
+            flow_speed: 0.35,
+            glow: 0.0,
+            kaleidoscope: 1.0,
+            palette: 0.0,
+            beat_pulse: 0.0,
+            tempo_sync: false,
+            modulators: [Modulator::default(); MODULATORS],
         }
     }
 }
@@ -411,6 +631,12 @@ impl GeneratorSettings {
         self.trace_length = finite_or(self.trace_length, defaults.trace_length).clamp(0.0, 1.0);
         self.trace_speed = finite_or(self.trace_speed, defaults.trace_speed).clamp(-1.0, 1.0);
         self.trace_spread = finite_or(self.trace_spread, defaults.trace_spread).clamp(0.0, 1.0);
+        self.flow_speed = unit(self.flow_speed, defaults.flow_speed);
+        self.glow = unit(self.glow, 0.0);
+        self.kaleidoscope = finite_or(self.kaleidoscope, 1.0).clamp(1.0, 12.0);
+        self.palette = finite_or(self.palette, 0.0).clamp(0.0, (GRADIENTS.len() - 1) as f32);
+        self.beat_pulse = unit(self.beat_pulse, 0.0);
+        self.modulators = self.modulators.map(Modulator::sanitized);
 
         self.depth = unit(self.depth, defaults.depth);
         self.scale = unit(self.scale, defaults.scale);
@@ -440,6 +666,19 @@ impl GeneratorSettings {
         ];
         self.fps = self.fps.clamp(1, 120);
         self
+    }
+
+    /// Changes the pattern and keeps the look. A pattern that draws sound
+    /// needs some audio amount to show anything, so it brings its own when
+    /// there is none.
+    pub fn choose_pattern(&mut self, pattern: RecursivePattern) {
+        if pattern.family() == Family::Audio
+            && self.pattern.family() != Family::Audio
+            && self.audio_amount == 0.0
+        {
+            self.audio_amount = 0.8;
+        }
+        self.pattern = pattern;
     }
 
     /// Recursion levels before pattern-specific offsets: 3 at 0, 7 at the

@@ -99,16 +99,34 @@ pub fn voices(sequence: &ShowSequence, sample_rate: u32) -> Vec<Voice> {
         .filter(|clip| is_audio(clip.track) && silent_reason(sequence, clip).is_none())
         .filter_map(|clip| {
             let track = sequence.track(clip.track)?;
-            Some(Voice {
+            let (fade_in, fade_out) = sequence.fades(clip);
+            let mut voice = Voice {
                 clip: clip.id,
                 asset: clip.asset,
                 start: at(clip.start),
                 end: at(clip.end()),
                 source: at(clip.source_in),
                 gain: gain(clip.gain_cb) * gain(track.gain_cb),
-                fade_in: at(clip.fade_in),
-                fade_out: at(clip.fade_out),
-            })
+                fade_in: at(fade_in),
+                fade_out: at(fade_out),
+            };
+            // A transition is a cross-fade: each clip plays on past the cut,
+            // into source beyond its own range. A dip stays within the clip.
+            if let Some(into) = sequence.transition_into(clip) {
+                if into.kind.overlaps() {
+                    let early = voice.start - at(into.start);
+                    voice.start -= early;
+                    voice.source -= early;
+                }
+                voice.fade_in = at(into.end) - voice.start;
+            }
+            if let Some(out) = sequence.transition_out_of(clip) {
+                if out.kind.overlaps() {
+                    voice.end = at(out.end);
+                }
+                voice.fade_out = voice.end - at(out.start);
+            }
+            Some(voice)
         })
         .collect()
 }
@@ -279,6 +297,8 @@ mod tests {
             gain_cb: 0,
             fade_in: 0,
             fade_out: 0,
+            look: Default::default(),
+            transition: None,
         }
     }
 
@@ -446,6 +466,41 @@ mod tests {
         let voice = &voices(&sequence, 48_000)[0];
         assert_eq!(voice.level(24_000), 0.5);
         assert!(voice.level(47_999) > 0.99);
+    }
+
+    #[test]
+    fn transitions_cross_fade_through_spare_source_without_a_level_change() {
+        use crate::sequence_look::TransitionKind;
+        let mut sequence = ShowSequence {
+            clips: vec![clip(1, A1, 4, 0, 30, 15), clip(2, A1, 4, 30, 30, 90)],
+            ..Default::default()
+        };
+        let known = |_: &SequenceClip| Some(1000);
+        // Ten frames, 25..35: 8,000 samples on each side of the cut.
+        sequence
+            .set_transition(2, TransitionKind::Dissolve, 10, &known)
+            .unwrap();
+        let heard = voices(&sequence, 48_000);
+        assert_eq!((heard[0].start, heard[0].end), (0, 56_000));
+        assert_eq!((heard[1].start, heard[1].end), (40_000, 96_000));
+        // Both keep reading their source where they would have been.
+        assert_eq!((heard[0].source, heard[1].source), (24_000, 136_000));
+        // The two gains always add up to one, so the sound does not dip.
+        for sample in [40_000, 44_321, 48_000, 55_999] {
+            let sum = heard[0].level(sample) + heard[1].level(sample);
+            assert!((sum - 1.0).abs() < 1e-5, "{sum} at {sample}");
+        }
+        let (out, _) = render(&sequence, 39_990, 16_020);
+        assert!(out.chunks(2).all(|frame| (frame[1] - 4.0).abs() < 1e-4));
+        // A dip falls to silence at the cut and stays inside both clips.
+        sequence
+            .set_transition(2, TransitionKind::Dip, 10, &known)
+            .unwrap();
+        let heard = voices(&sequence, 48_000);
+        assert_eq!((heard[0].end, heard[1].start), (48_000, 48_000));
+        assert_eq!((heard[0].level(44_000), heard[1].level(52_000)), (0.5, 0.5));
+        assert_eq!(heard[1].level(48_000), 0.0);
+        assert_eq!(heard[0].level(40_000), 1.0);
     }
 
     #[test]

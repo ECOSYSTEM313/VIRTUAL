@@ -283,7 +283,49 @@ pub const GENERATOR_PARAMETERS: &[GeneratorParameter] = &[
         min: 0.0,
         max: 1.0,
     },
+    GeneratorParameter {
+        id: 46,
+        name: "flow speed",
+        min: 0.0,
+        max: 1.0,
+    },
+    GeneratorParameter {
+        id: 47,
+        name: "glow",
+        min: 0.0,
+        max: 1.0,
+    },
+    GeneratorParameter {
+        id: 48,
+        name: "kaleidoscope",
+        min: 1.0,
+        max: 12.0,
+    },
+    GeneratorParameter {
+        id: 49,
+        name: "palette",
+        min: 0.0,
+        max: (crate::GRADIENTS.len() - 1) as f32,
+    },
+    GeneratorParameter {
+        id: 50,
+        name: "beat pulse",
+        min: 0.0,
+        max: 1.0,
+    },
+    GeneratorParameter {
+        id: 51,
+        name: "tempo sync",
+        min: 0.0,
+        max: 1.0,
+    },
 ];
+
+/// On/off controls, which a pad toggles instead of sweeping.
+pub const fn is_switch(id: u8) -> bool {
+    matches!(id, 43 | 44 | 51)
+}
+
 impl GeneratorSettings {
     pub fn parameter(&self, id: u8) -> Option<f32> {
         let p = GENERATOR_PARAMETERS.get(id as usize)?;
@@ -340,6 +382,12 @@ impl GeneratorSettings {
                     .unwrap_or(0) as f32
                     / (crate::RecursivePattern::ALL.len() - 1) as f32
             }
+            46 => self.flow_speed,
+            47 => self.glow,
+            48 => self.kaleidoscope,
+            49 => self.palette,
+            50 => self.beat_pulse,
+            51 => f32::from(self.tempo_sync),
             _ => return None,
         };
         Some(((value - p.min) / (p.max - p.min)).clamp(0.0, 1.0))
@@ -399,9 +447,15 @@ impl GeneratorSettings {
             43 => self.flatten = v >= 0.5,
             44 => self.transparent = v >= 0.5,
             45 => {
-                self.pattern = crate::RecursivePattern::ALL
-                    [(v * (crate::RecursivePattern::ALL.len() - 1) as f32).round() as usize]
+                let last = (crate::RecursivePattern::ALL.len() - 1) as f32;
+                self.choose_pattern(crate::RecursivePattern::ALL[(v * last).round() as usize]);
             }
+            46 => self.flow_speed = v,
+            47 => self.glow = v,
+            48 => self.kaleidoscope = v,
+            49 => self.palette = v,
+            50 => self.beat_pulse = v,
+            51 => self.tempo_sync = v >= 0.5,
             _ => {}
         }
     }
@@ -421,6 +475,7 @@ mod tests {
         // Saved MIDI/OSC mappings reference these ids; never reorder them.
         assert_eq!(GENERATOR_PARAMETERS[0].name, "depth");
         assert_eq!(GENERATOR_PARAMETERS[45].name, "pattern");
+        assert_eq!(GENERATOR_PARAMETERS[51].name, "tempo sync");
     }
 
     #[test]

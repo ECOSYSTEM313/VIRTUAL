@@ -2,6 +2,65 @@
 
 ## Unreleased
 
+### Generators (2026-12-25)
+
+- 15 new patterns, 38 in all: four drawn by the live sound, six moving scenes and
+  five fields that fill the frame.
+- For every pattern: glow, kaleidoscope, eleven gradient palettes, tempo sync,
+  beat pulse and three modulators that move any control by shape, chance, beat
+  or sound.
+- New window with a picture of every pattern, 16 ready-made looks, **Surprise
+  me**, **Mutate** and **Back**. Looks you keep are saved with the project.
+- Cues can bring in a saved generator look, and **Record cue** now records
+  generator decks.
+- Drawing uses several processor cores. Polynomial Contours no longer stalls
+  while its shape changes.
+- Generators in existing projects look as before. A knob mapped to **Pattern**
+  now sweeps 38 patterns, so its positions land on different ones: check it
+  before a show.
+- Clicking a pattern's picture brings its starting look. Turn on **Keep
+  settings** for the old behavior.
+- Projects keep format version 10. An older build shows a new pattern as Fractal
+  Tree, drops the new settings when it saves, and cannot open a show that has
+  MIDI or audio mappings to the new controls.
+
+### Cues, snapshots and show preparation (2026-12-25)
+
+- New **Cues** workspace: an ordered cue list with Go, Next, Previous, Hold and
+  Cancel. Cues start at once, on the beat or bar, after another cue, or at a
+  timeline frame, and can be rehearsed without touching Program.
+- Snapshots of the mix, recalled in whole or in part, at once or as a fade. A
+  fader you move during a fade stays yours.
+- Show Mode shows the next cue and its notes in large type.
+- Click the status bar summary for the **Show check**: every check in detail, a
+  checklist the crew signs off, and a JSON report.
+- **File → Pack show…** collects a show and all its files into one folder that
+  opens on another machine. **Check show pack…** finds files damaged on the way.
+- While the timeline drives Program, the notice strip names each deck's clip and
+  the one coming next.
+- Drawing a slider no longer rounds the value behind it. Values set by a
+  controller, envelope or fade are now kept exactly.
+- A recovered session gets its deck layer order back.
+- The Edit workspace and top bar fit a 1024 × 640 window.
+- Projects keep format version 10. An older build of VIRTUAL ignores cues,
+  snapshots and the checklist and drops them when it saves. It cannot open a
+  show that has MIDI or audio mappings to cues or snapshots.
+
+### Timeline looks, keyframes and transitions (2026-12-25)
+
+- Timeline clips have their own opacity, motion, crop and effects, all of which
+  can be keyframed, and picture fades. Edit them in the new **Clip** tab beside
+  the Source monitor; double-click a clip to open it.
+- Dissolves, dips, wipes, pushes and zooms between touching clips
+  (`Cmd/Ctrl+D`), with easing and linked sound cross-fading. They play the same
+  in the preview, in movie export and live with **Drive live Program** on.
+- The armed timeline reads the next clip ahead of a cut, so a deck no longer
+  goes black while its decoder starts.
+- The clip inspector opens for linked picture and sound. Dragging one of its
+  values is now a single undo step.
+- Projects keep format version 10. An older build of VIRTUAL that also reads
+  version 10 ignores the new settings and drops them when it saves.
+
 ### Direct mixer distortion faders (2026-10-07)
 
 - Six native deck-effect faders: Wave distortion, Vortex distortion, Block

@@ -63,6 +63,25 @@ impl State {
                         now,
                     );
                 }
+                ui::UiAction::Cue(control) => {
+                    self.dispatch_control_update(
+                        virtual_core::ControlUpdate {
+                            target: ControlTarget::Cue(control),
+                            value: 1.0,
+                        },
+                        CommandOrigin::Operator,
+                        now,
+                    );
+                }
+                ui::UiAction::StandByCue(id) => self.stand_by_cue(id, now),
+                ui::UiAction::RecallSnapshot(id) => {
+                    let seconds = f64::from(self.ui.cues.recall_seconds);
+                    if let Err(error) =
+                        self.recall_snapshot(id, seconds, CommandOrigin::Operator, now)
+                    {
+                        self.ui.cues.status = error;
+                    }
+                }
                 ui::UiAction::MoveClip { from, to } => self.move_clip(from, to, now),
                 ui::UiAction::ClearSlot(address) => {
                     self.clear_clip(address, now, CommandOrigin::Operator);
@@ -95,6 +114,10 @@ impl State {
                 ui::UiAction::RelinkPoolMedia(id) => self.relink_pool_dialog(id),
                 ui::UiAction::SaveProject => self.save_project_from_ui(),
                 ui::UiAction::SaveProjectAs => self.save_project_as_dialog(),
+                ui::UiAction::PackShow => self.pack_show_dialog(),
+                ui::UiAction::CheckShowPack => self.check_show_pack_dialog(),
+                ui::UiAction::CancelShowPack => self.cancel_show_pack(),
+                ui::UiAction::SavePreflightReport(report) => self.save_preflight_report(&report),
                 ui::UiAction::OpenProject => self.open_project_from_ui(),
                 ui::UiAction::BrowseOpenProject => self.open_project_dialog(),
                 ui::UiAction::OpenRecentProject(path) => self.open_recent_project(path),
@@ -301,6 +324,7 @@ impl ui::UiAction {
             self,
             Self::Restart(_) | Self::Seek(_) | Self::Launch(_) | Self::LaunchScene(_)
             | Self::SaveProject | Self::TapTempo | Self::HalfTempo | Self::DoubleTempo
+            | Self::Cue(_) | Self::StandByCue(_) | Self::RecallSnapshot(_)
             | Self::MidiCancelLearn | Self::MidiClockContinue
             | Self::SetOutputEnabled(true)
             // Live video switching and recording are intentional performance controls.

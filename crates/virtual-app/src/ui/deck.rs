@@ -188,7 +188,7 @@ fn draw_transport(
     let live = matches!(mixer.deck(id).state, DeckState::Live(_));
     let generated = matches!(mixer.deck(id).state, DeckState::Generator(_));
     if live || generated {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             mappable(
                 ui,
                 midi_map,

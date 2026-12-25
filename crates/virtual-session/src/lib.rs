@@ -496,6 +496,8 @@ pub fn control_parameter_path(target: ControlTarget) -> String {
         ControlTarget::DeckLayerDown(deck) => format!("deck.{deck}.layer.down"),
         ControlTarget::LayerReset => "mixer.layer.reset".to_owned(),
         ControlTarget::UiButton(key) => format!("ui.button.{key:016x}"),
+        ControlTarget::Cue(control) => format!("cue.{}", control.id()),
+        ControlTarget::SnapshotRecall(index) => format!("snapshot.{index}.recall"),
         ControlTarget::DeckRestart(deck) => format!("deck.{deck}.restart"),
         ControlTarget::ClipLaunch { deck, slot } => format!("deck.{deck}.clip.{slot}.launch"),
         ControlTarget::SceneLaunch(slot) => format!("scene.{slot}.launch"),

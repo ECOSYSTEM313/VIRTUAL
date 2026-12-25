@@ -42,7 +42,7 @@ work on input; feedback is sent under `/virtual` only.
 | `/virtual/deck/{1-4}/restart` | optional trigger | Restart deck |
 | `/virtual/deck/{1-4}/clip/{1-8}/launch` | optional trigger | Launch clip |
 | `/virtual/deck/{1-4}/package/{parameter-key}` | float | Set a deck-package parameter by its 16-digit stable hexadecimal key |
-| `/virtual/deck/{1-4}/generator/{0-45}` | float 0–1 | Set a generator parameter by its stable ID (see GENERATORS.md) |
+| `/virtual/deck/{1-4}/generator/{0-51}` | float 0–1 | Set a generator parameter by its stable ID (see GENERATORS.md) |
 | `/virtual/deck/{1-4}/mute` | bool or 0/1 | Mute (bypass) the deck in the program mix |
 | `/virtual/deck/{1-4}/layer/pin` | bool or 0/1 | Pin the deck over the crossfaded mix; 0 unpins it |
 | `/virtual/deck/{1-4}/layer/top` | optional trigger | Bring the deck to the top layer |
@@ -51,6 +51,12 @@ work on input; feedback is sent under `/virtual` only.
 | `/virtual/layers/reset` | optional trigger | Restore A–D stacking and unpin |
 | `/virtual/button/{key}` | optional trigger | Press an on-screen button by its 16-digit hexadecimal key (shown in OSC feedback after a MIDI/OSC press) |
 | `/virtual/scene/{1-8}/launch` | optional trigger | Launch scene |
+| `/virtual/cue/go` | optional trigger | Fire the next cue, or resume while held |
+| `/virtual/cue/next` | optional trigger | Make the following cue the next one; nothing fires |
+| `/virtual/cue/previous` | optional trigger | Make the cue before it the next one; nothing fires |
+| `/virtual/cue/hold` | optional trigger | Pause waits, follows, fades and the armed timeline; again to resume |
+| `/virtual/cue/cancel` | optional trigger | Drop what is waiting, following or fading |
+| `/virtual/snapshot/{1-32}/recall` | optional trigger | Recall a snapshot by its place in the list |
 
 Trigger routes default to `1` when sent without arguments. Sending a trigger
 value below `0.5` is treated as a release edge and does not mutate or journal

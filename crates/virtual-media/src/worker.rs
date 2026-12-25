@@ -1,14 +1,17 @@
 //! Bounded decoder actor used by each active mixer deck.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use virtual_core::MediaTime;
-use virtual_generate::{AudioBands, Generator, GeneratorSettings, GeneratorStats};
+use virtual_generate::{
+    AudioBands, Generator, GeneratorInput, GeneratorSettings, GeneratorStats, SCOPE_POINTS,
+    SPECTRUM_BINS,
+};
 use virtual_hap::Decoder as HapDecoder;
 
 use crate::capture_interrupt::CaptureCancellation;
@@ -104,10 +107,16 @@ impl ArmedDecoderFailure {
 }
 
 /// Lock-free exchange between the render thread and a generator session:
-/// live audio bands in, last-frame statistics out. Neither side waits.
-#[derive(Debug, Default)]
+/// live sound and tempo in, last-frame statistics out. Neither side waits,
+/// so a frame may mix two neighbouring moments of sound, which nobody sees.
+#[derive(Debug)]
 struct GeneratorLink {
-    audio: [AtomicU32; 3],
+    bands: [AtomicU32; 3],
+    spectrum: [AtomicU32; SPECTRUM_BINS],
+    scope: [AtomicU32; SCOPE_POINTS],
+    bpm: AtomicU32,
+    beat: AtomicU64,
+    grid: AtomicU32,
     segments: AtomicU32,
     drawn: AtomicU32,
     depths: AtomicU32,
@@ -116,19 +125,54 @@ struct GeneratorLink {
     render_micros: AtomicU32,
 }
 
+impl Default for GeneratorLink {
+    fn default() -> Self {
+        let link = Self {
+            bands: Default::default(),
+            spectrum: std::array::from_fn(|_| AtomicU32::default()),
+            scope: std::array::from_fn(|_| AtomicU32::default()),
+            bpm: AtomicU32::default(),
+            beat: AtomicU64::default(),
+            grid: AtomicU32::default(),
+            segments: AtomicU32::default(),
+            drawn: AtomicU32::default(),
+            depths: AtomicU32::default(),
+            flags: AtomicU32::default(),
+            generate_micros: AtomicU32::default(),
+            render_micros: AtomicU32::default(),
+        };
+        link.set_input(&GeneratorInput::default());
+        link
+    }
+}
+
 impl GeneratorLink {
-    fn set_audio(&self, audio: AudioBands) {
-        for (slot, value) in self.audio.iter().zip([audio.bass, audio.mid, audio.high]) {
-            slot.store(value.to_bits(), Ordering::Relaxed);
-        }
+    fn set_input(&self, input: &GeneratorInput) {
+        let store = |slots: &[AtomicU32], values: &[f32]| {
+            for (slot, value) in slots.iter().zip(values) {
+                slot.store(value.to_bits(), Ordering::Relaxed);
+            }
+        };
+        let AudioBands { bass, mid, high } = input.bands;
+        store(&self.bands, &[bass, mid, high]);
+        store(&self.spectrum, &input.spectrum);
+        store(&self.scope, &input.scope);
+        self.bpm.store(input.bpm.to_bits(), Ordering::Relaxed);
+        self.beat.store(input.beat.to_bits(), Ordering::Relaxed);
     }
 
-    fn audio(&self) -> AudioBands {
-        let band = |index: usize| f32::from_bits(self.audio[index].load(Ordering::Relaxed));
-        AudioBands {
-            bass: band(0),
-            mid: band(1),
-            high: band(2),
+    fn input(&self) -> GeneratorInput {
+        let load = |slot: &AtomicU32| f32::from_bits(slot.load(Ordering::Relaxed));
+        GeneratorInput {
+            bands: AudioBands {
+                bass: load(&self.bands[0]),
+                mid: load(&self.bands[1]),
+                high: load(&self.bands[2]),
+            },
+            spectrum: std::array::from_fn(|index| load(&self.spectrum[index])),
+            scope: std::array::from_fn(|index| load(&self.scope[index])),
+            beat: f64::from_bits(self.beat.load(Ordering::Relaxed)),
+            bpm: load(&self.bpm),
         }
     }
 
@@ -147,6 +191,10 @@ impl GeneratorLink {
             .store(stats.generate_micros, Ordering::Relaxed);
         self.render_micros
             .store(stats.render_micros, Ordering::Relaxed);
+        self.grid.store(
+            u32::from(stats.grid[0]) << 16 | u32::from(stats.grid[1]),
+            Ordering::Relaxed,
+        );
     }
 
     fn stats(&self) -> GeneratorStats {
@@ -161,6 +209,10 @@ impl GeneratorLink {
             planar: flags & 2 != 0,
             generate_micros: self.generate_micros.load(Ordering::Relaxed),
             render_micros: self.render_micros.load(Ordering::Relaxed),
+            grid: [
+                (self.grid.load(Ordering::Relaxed) >> 16) as u16,
+                self.grid.load(Ordering::Relaxed) as u16,
+            ],
         }
     }
 }
@@ -310,8 +362,8 @@ impl DeckDecoder {
             .send(DecoderCommand::GeneratorSettings(settings));
     }
 
-    pub fn set_generator_audio(&self, audio: AudioBands) {
-        self.generator_link.set_audio(audio);
+    pub fn set_generator_input(&self, input: &GeneratorInput) {
+        self.generator_link.set_input(input);
     }
 
     pub fn generator_stats(&self) -> GeneratorStats {
@@ -459,7 +511,7 @@ impl Session {
                 let interval = 1.0 / f64::from(generator.settings().fps.max(1));
                 let [width, height] = generator.extent();
                 let mut data = pool.acquire(width as usize * height as usize * 4);
-                generator.render(*clock, link.audio(), &mut data);
+                generator.render(*clock, link.input(), &mut data);
                 link.publish(generator.stats());
                 let micros = |seconds: f64| (seconds * 1_000_000.0).round() as i64;
                 let pts = MediaTime::new(micros(*clock), 1_000_000).map_err(|e| e.to_string())?;
@@ -939,6 +991,22 @@ mod tests {
         assert!(status.success());
         assert!(probe_movie(&with_audio).unwrap().has_audio);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sound_tempo_and_statistics_cross_to_the_worker_unchanged() {
+        let link = GeneratorLink::default();
+        assert_eq!(link.input(), GeneratorInput::default());
+        let input = GeneratorInput::demo(12.34);
+        link.set_input(&input);
+        assert_eq!(link.input(), input);
+        let stats = GeneratorStats {
+            grid: [640, 360],
+            planar: true,
+            ..Default::default()
+        };
+        link.publish(stats);
+        assert_eq!(link.stats(), stats);
     }
 
     #[test]

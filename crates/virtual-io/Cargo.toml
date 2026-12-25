@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 cpal.workspace = true
+crc32fast.workspace = true
 log.workspace = true
 midir.workspace = true
 virtual-core.workspace = true

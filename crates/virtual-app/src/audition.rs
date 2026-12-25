@@ -37,6 +37,8 @@ pub(crate) struct AuditionFrame {
 #[derive(Default)]
 struct Slot {
     request: Option<AuditionRequest>,
+    /// Close the open file until the next request.
+    rest: bool,
     closed: bool,
 }
 
@@ -46,20 +48,39 @@ pub(crate) struct AuditionWorker {
     results: Receiver<AuditionFrame>,
 }
 
-/// Decode the last frame that starts at or before the requested time.
-fn serve(reader: &mut SourceFrameReader, request: &AuditionRequest) -> Result<RgbaFrame, String> {
+/// Decode the last frame that starts at or before the requested time, scaled
+/// down when it has to fit something.
+fn serve(
+    reader: &mut SourceFrameReader,
+    request: &AuditionRequest,
+    fit: Option<[u32; 2]>,
+) -> Result<RgbaFrame, String> {
     reader
         .frame_at(&request.path, request.time, request.seek_to)
-        .map(|frame| scale_rgba_to_fit(&frame.pixels, PREVIEW_EXTENT))
+        .map(|frame| {
+            fit.map_or_else(
+                || frame.pixels.clone(),
+                |extent| scale_rgba_to_fit(&frame.pixels, extent),
+            )
+        })
 }
 
 impl AuditionWorker {
     pub fn new() -> Self {
+        Self::spawn("virtual-source-audition", Some(PREVIEW_EXTENT))
+    }
+
+    /// A worker that hands over frames as they are in the file.
+    pub fn full_size() -> Self {
+        Self::spawn("virtual-live-spare", None)
+    }
+
+    fn spawn(name: &str, fit: Option<[u32; 2]>) -> Self {
         let slot = Arc::new((Mutex::new(Slot::default()), Condvar::new()));
         let (outgoing, results) = mpsc::sync_channel(2);
         let shared = Arc::clone(&slot);
         std::thread::Builder::new()
-            .name("virtual-source-audition".to_owned())
+            .name(name.to_owned())
             .spawn(move || {
                 let mut reader = SourceFrameReader::default();
                 loop {
@@ -70,13 +91,16 @@ impl AuditionWorker {
                             if slot.closed {
                                 return;
                             }
+                            if std::mem::take(&mut slot.rest) {
+                                reader.close();
+                            }
                             if let Some(request) = slot.request.take() {
                                 break request;
                             }
                             slot = wake.wait(slot).unwrap_or_else(PoisonError::into_inner);
                         }
                     };
-                    let result = serve(&mut reader, &request);
+                    let result = serve(&mut reader, &request, fit);
                     if result.is_err() {
                         reader.close();
                     }
@@ -98,6 +122,15 @@ impl AuditionWorker {
     pub fn submit(&self, request: AuditionRequest) {
         let (lock, wake) = &*self.slot;
         lock.lock().unwrap_or_else(PoisonError::into_inner).request = Some(request);
+        wake.notify_one();
+    }
+
+    /// Drop a request that has not started and close the file.
+    pub fn rest(&self) {
+        let (lock, wake) = &*self.slot;
+        let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.request = None;
+        slot.rest = true;
         wake.notify_one();
     }
 

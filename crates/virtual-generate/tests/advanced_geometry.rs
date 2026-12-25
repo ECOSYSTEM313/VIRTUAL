@@ -5,7 +5,7 @@ use virtual_generate::{
 
 #[test]
 fn echoes_share_budget_and_keep_trace_coordinates() {
-    for pattern in RecursivePattern::ALL {
+    for pattern in RecursivePattern::ALL.into_iter().filter(|p| p.is_shape()) {
         let settings = GeneratorSettings {
             pattern,
             echo_copies: 24.0,
@@ -51,7 +51,7 @@ fn polynomial_slices_satisfy_the_surface_equation() {
 
 #[test]
 fn normalized_parameters_are_stable_bounded_and_reject_nonfinite_input() {
-    assert_eq!(GENERATOR_PARAMETERS.len(), 46);
+    assert_eq!(GENERATOR_PARAMETERS.len(), 52);
     let mut settings = GeneratorSettings::default();
     for (i, p) in GENERATOR_PARAMETERS.iter().enumerate() {
         assert_eq!(p.id as usize, i);
@@ -59,7 +59,7 @@ fn normalized_parameters_are_stable_bounded_and_reject_nonfinite_input() {
             settings.set_parameter(p.id, value);
             let actual = settings.parameter(p.id).unwrap();
             assert!((0.0..=1.0).contains(&actual));
-            if p.id < 43 {
+            if !matches!(p.id, 43..=45 | 51) {
                 assert!((actual - value).abs() < 0.00001, "{}", p.name);
             }
         }

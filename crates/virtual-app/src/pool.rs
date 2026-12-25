@@ -241,6 +241,16 @@ impl MediaPool {
             .map(|seconds| rate.frames_floor(seconds))
     }
 
+    /// Seconds of source each probed asset has. Stills hold as long as asked,
+    /// so they are not listed.
+    pub fn lengths(&self) -> std::collections::HashMap<u64, f64> {
+        self.assets
+            .iter()
+            .filter(|asset| !asset.still())
+            .filter_map(|asset| Some((asset.id, asset.duration()?)))
+            .collect()
+    }
+
     /// Probed files with audio whose waveform has not been asked for yet.
     /// Each is handed out once; `defer_peaks` hands one back.
     pub fn take_unwaved(&mut self) -> Vec<(u64, PathBuf)> {

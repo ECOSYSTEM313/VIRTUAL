@@ -520,3 +520,53 @@ fn v9_golden_project_loads_with_unity_audio_and_v10_round_trips() {
     assert!(load_project(&path).is_err());
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn clip_looks_and_transitions_survive_a_save_in_the_current_format() {
+    use virtual_core::sequence_look::{LookParam, TransitionKind};
+    let mut project = load_project(fixture_path("tests/fixtures/project-v10.virtual")).unwrap();
+    let id = project
+        .sequence
+        .clips
+        .iter()
+        .find(|clip| !virtual_core::sequence::is_audio(clip.track))
+        .unwrap()
+        .id;
+    let mut second = project.sequence.clip(id).unwrap().clone();
+    // A clip of its own after everything else, met by a second one.
+    second.start = project.sequence.duration() + 30;
+    second.link = 0;
+    let mut third = second.clone();
+    third.start = second.end();
+    let first = project.sequence.overwrite_edit(second).unwrap();
+    let next = project.sequence.overwrite_edit(third).unwrap();
+    let clip = project
+        .sequence
+        .clips
+        .iter_mut()
+        .find(|clip| clip.id == first)
+        .unwrap();
+    clip.fade_in = 5;
+    clip.look.set(LookParam::Contrast, 0, 1.3);
+    clip.look.set_animated(LookParam::PositionX, 0, true);
+    clip.look.set(LookParam::PositionX, 9, -0.123_456_7);
+    project
+        .sequence
+        .set_transition(next, TransitionKind::Dip, 4, &|_| None)
+        .unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "virtual-look-{}.virtual",
+        virtual_io::new_project_id()
+    ));
+    save_project_atomic(&path, &project).unwrap();
+    assert_eq!(load_project(&path).unwrap(), project);
+    // An amount outside its range is refused, as every damaged file is.
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let clips = raw["sequence"]["clips"].as_array_mut().unwrap();
+    let looked = clips.iter_mut().find(|clip| clip["id"] == first).unwrap();
+    looked["look"][0]["value"] = serde_json::json!(99.0);
+    fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    assert!(load_project(&path).is_err());
+    fs::remove_file(path).unwrap();
+}

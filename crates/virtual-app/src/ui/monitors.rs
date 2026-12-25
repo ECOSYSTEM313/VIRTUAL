@@ -27,8 +27,48 @@ fn stage(ui: &mut egui::Ui, height: f32, picture: Option<(egui::TextureId, egui:
     }
 }
 
+/// The Source monitor's tabs: the source itself, or the selected clip.
+fn draw_tabs(ui: &mut egui::Ui, state: &mut UiState) {
+    let name = state
+        .media_pool
+        .selected
+        .and_then(|id| state.media_pool.get(id))
+        .map(|asset| asset.name.clone());
+    let focused = state.audition.focused && state.audition.active();
+    let palette = state.theme.palette();
+    let editor = &mut state.session_editor;
+    ui.horizontal(|ui| {
+        if widgets::tab(ui, !editor.clip_tab, "Source")
+            .on_hover_text("Audition the selected media and mark its range")
+            .clicked()
+        {
+            editor.clip_tab = false;
+        }
+        if widgets::tab(ui, editor.clip_tab, "Clip")
+            .on_hover_text(
+                "Picture, sound, speed and transition of the clip selected on the timeline",
+            )
+            .clicked()
+        {
+            editor.clip_tab = true;
+            editor.clip_tab_source = state.media_pool.selected;
+        }
+        if editor.clip_tab {
+            return;
+        }
+        if focused {
+            ui.colored_label(palette.accent, "Keyboard")
+                .on_hover_text("Space, J/K/L, arrows, I and O act on the source. Click the timeline or press Esc to return.");
+        }
+        if let Some(name) = name {
+            ui.add(egui::Label::new(egui::RichText::new(name).weak()).truncate());
+        }
+    });
+}
+
 /// The Source monitor plays the selected pool asset on its own decoder.
 fn draw_source(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
+    draw_tabs(ui, state);
     let palette = state.theme.palette();
     let fps = state.sequence.fps;
     let editable = !state.session_editor.armed && !state.session_editor.playing;
@@ -40,16 +80,6 @@ fn draw_source(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
         .and_then(crate::audition::SourceAudition::playable)
         .cloned();
     let mut control = None;
-    ui.horizontal(|ui| {
-        widgets::title(ui, "Source");
-        ui.add(
-            egui::Label::new(asset.as_ref().map_or("", |a| a.name.as_str())).truncate(),
-        );
-        if audition.focused && movie.is_some() {
-            ui.colored_label(palette.accent, "Keyboard")
-                .on_hover_text("Space, J/K/L, arrows, I and O act on the source. Click the timeline or press Esc to return.");
-        }
-    });
     // The auditioned frame when there is one; the poster until it arrives.
     let texture = audition
         .texture
@@ -183,10 +213,11 @@ fn draw_source(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
             let length = asset.duration().unwrap_or(21_600.0);
             let (mut start, end) = asset.range();
             let mut end = end.unwrap_or(start);
-            ui.label("In (s)");
             if ui
                 .add(
                     egui::DragValue::new(&mut start)
+                        .prefix("In ")
+                        .suffix(" s")
                         .speed(0.1)
                         .range(0.0..=(length - 0.01).max(0.0)),
                 )
@@ -198,10 +229,11 @@ fn draw_source(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
                     asset.mark_out = None;
                 }
             }
-            ui.label("Out (s)");
             if ui
                 .add(
                     egui::DragValue::new(&mut end)
+                        .prefix("Out ")
+                        .suffix(" s")
                         .speed(0.1)
                         .range(0.0..=length),
                 )
@@ -211,7 +243,9 @@ fn draw_source(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
                 asset.mark_out = Some(end);
             }
             let (start, end) = asset.range();
-            if let Some(end) = end {
+            if ui.available_width() < 60.0 {
+                // A narrow monitor would push the row out of its card.
+            } else if let Some(end) = end {
                 ui.weak(format!(
                     "{:.2} s{}",
                     end - start,
@@ -255,14 +289,33 @@ pub(super) fn draw_session(ui: &mut egui::Ui, state: &mut UiState) {
     let room = ui.available_height();
     // Around the picture: the card's margins and title, then the Source
     // monitor's transport, scrub and mark rows or Program's timecode.
+    // Counting short would make the panel outgrow its size, frame by frame.
     let gap = ui.spacing().item_spacing.y;
     let row = widgets::button_height(ui) + gap;
     let title = ui.spacing().interact_size.y + gap;
     let below = room - 20.0 - title;
-    let height = (below - 3.0 * row).clamp(60.0, 640.0);
+    let height = (below - 3.0 * row - gap).clamp(60.0, 640.0);
     let program_height = (below - row).clamp(60.0, 720.0);
+    // Choosing media means looking at it.
+    if state.session_editor.clip_tab_source != state.media_pool.selected {
+        state.session_editor.clip_tab = false;
+    }
+    let clip_tab = state.session_editor.clip_tab;
     ui.columns(2, |columns| {
-        let source = widgets::card(&mut columns[0], "", |ui| draw_source(ui, state, height)).response.rect;
+        let source = widgets::card(&mut columns[0], "", |ui| {
+            if clip_tab {
+                draw_tabs(ui, state);
+                egui::ScrollArea::vertical()
+                    .id_salt("edit-clip-scroll")
+                    .auto_shrink([false, false])
+                    .max_height(below)
+                    .show(ui, |ui| super::session::draw_inspector(ui, state));
+            } else {
+                draw_source(ui, state, height);
+            }
+        })
+        .response
+        .rect;
         // A click picks which monitor the transport keys drive.
         let pressed = columns[0].input(|input| {
             input
@@ -272,7 +325,8 @@ pub(super) fn draw_session(ui: &mut egui::Ui, state: &mut UiState) {
                 .flatten()
         });
         if let Some(position) = pressed {
-            state.audition.focused = source.contains(position);
+            // The Clip tab leaves the transport keys with the timeline.
+            state.audition.focused = !clip_tab && source.contains(position);
         }
         if state.audition.focused && state.audition.active() {
             columns[0].painter().rect_stroke(

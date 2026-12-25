@@ -266,7 +266,7 @@ milestone 4. Nobody has yet listened to it.
   Live inputs (cameras, streams, generators) are not pool media and cannot
   be in a sequence.
 - *Job.* One frame at a time on its own thread: at most one decoded frame
-  per deck and one rendered frame in memory, no queues. Progress, cancel,
+  per deck (two in a transition) and one rendered frame in memory, no queues. Progress, cancel,
   preflight of every clip, explicit errors, and a temporary file renamed on
   success ([movie_export.rs](../crates/virtual-media/src/movie_export.rs)).
 - *Presets.* FFV1/MKV, H.264/MOV and ProRes 422 HQ/MOV, each with PCM audio,
@@ -306,6 +306,32 @@ the mixer. That predates this work and export reproduces it faithfully.
 **Exit:** Animated effects, a transition and a nested edit survive undo and
   save/reload and render consistently at tested frames, including insufficient
   handles and temporal-effect boundaries.
+
+**Status: partly implemented.**
+
+- *Clip looks.* [sequence_look.rs](../crates/virtual-core/src/sequence_look.rs)
+  holds a clip's parameters under stable names, each a constant or keyframes
+  counted in frames from the clip's start. A head edit re-bases them, so cuts
+  and trims never change the value under a remaining frame. The app's
+  [sequence_look.rs](../crates/virtual-app/src/sequence_look.rs) applies them to
+  a copy of the deck settings each frame is drawn with, for live output,
+  preview and export alike. Live modulation is added on top of clip amounts.
+- *Transitions* are stored on the incoming clip and centred on the cut. Length
+  is limited by both clips and their spare source. After each edit they are
+  shortened or removed to fit. The renderer composes the picture once per side
+  and mixes the results in linear light, so N decks crossing at once cost 2^N
+  passes. Sound cross-fades linearly through the same spare source.
+- *Exit check.* Keyframed looks and transitions are tested through undo,
+  save/reload, preview and export, including missing handles.
+- *Live playback* gives each armed deck two spare readers. They open the next
+  clip ahead of the cut and hold the outgoing one past it, and the compositor
+  mixes on the GPU with the shader the preview and export use. A spare that is
+  late costs the transition, not the show. Tested frame by frame with real
+  files and a simulated playhead; not yet rehearsed with show media.
+- *Not done:* effect packages, multiple instances or a per-clip effect order (clips use the
+  deck's stages and their order); track-level effects; titles, masks and nested
+  sequences; scopes, curves and color management. Temporal effects are still
+  not rendered offline.
 
 ### 6. Professional workflows and ecosystem
 

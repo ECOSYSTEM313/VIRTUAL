@@ -28,6 +28,8 @@ pub(crate) fn requested_depth(pattern: RecursivePattern, levels: u32) -> u32 {
         GeodesicSphere => levels.saturating_sub(4),
         ChebyshevCurve | PolynomialContours | Supershape | RoseCurve | Lissajous
         | SphericalWeave | MobiusRibbon | Spirograph | TorusKnot => levels,
+        // Scenes and fields scale by their own counts instead.
+        _ => levels,
     }
 }
 
@@ -72,6 +74,7 @@ pub(crate) fn estimate(params: &GeometryParams, depth: u32) -> u64 {
         RoseCurve | Lissajous | SphericalWeave | MobiusRibbon | Spirograph | TorusKnot => {
             256 * u64::from(depth.max(1))
         }
+        _ => 0,
     }
 }
 
@@ -189,6 +192,7 @@ pub(crate) fn build(p: &GeometryParams, depth: u32, out: &mut Builder) {
         RoseCurve | Lissajous | SphericalWeave | MobiusRibbon | Spirograph | TorusKnot => {
             parametric_curve(&mut c, depth)
         }
+        _ => {}
     }
 }
 
@@ -737,27 +741,30 @@ fn advanced_curves(c: &mut Ctx, depth: u32) {
         )
     };
     // Positive even powers and nonnegative cross terms keep each radial
-    // slice bounded and monotone, making bisection deterministic.
+    // slice bounded and monotone.
     let order = ((p.surface_order / 2.0).round().clamp(1.0, 6.0) as i32) * 2;
     let contour_point = |t: f32, z: f32| {
         let (sin, cos) = t.sin_cos();
-        let field = |r: f32| {
-            let (x, y) = (r * cos, r * sin);
-            x.powi(order)
-                + y.powi(order)
-                + z.powi(order)
-                + p.surface_cross * (x * x * y * y + y * y * z * z + z * z * x * x)
-        };
-        let (mut lo, mut hi) = (0.0, 2.0);
-        for _ in 0..24 {
-            let mid = (lo + hi) * 0.5;
-            if field(mid) > 1.0 {
-                hi = mid;
-            } else {
-                lo = mid;
+        // Along one direction the surface is a·rⁿ + b·r⁴ + c·r² = d.
+        let a = cos.powi(order) + sin.powi(order);
+        let b = p.surface_cross * cos * cos * sin * sin;
+        let c = p.surface_cross * z * z;
+        let d = 1.0 - z.powi(order);
+        // Without the cross terms the answer is exact, and they only pull it
+        // inward. The left side is convex, so Newton steps from there close
+        // in on the root without ever passing it.
+        let mut r = (d / a).powf(1.0 / order as f32);
+        for _ in 0..12 {
+            let square = r * r;
+            let top = a * r.powi(order) + (b * square + c) * square - d;
+            let slope = order as f32 * a * r.powi(order - 1) + (4.0 * b * square + 2.0 * c) * r;
+            let step = top / slope;
+            r -= step;
+            if step.abs() < 1e-6 {
+                break;
             }
         }
-        orient(Vec3::new(cos * (lo + hi) * 0.5, sin * (lo + hi) * 0.5, z))
+        orient(Vec3::new(cos * r, sin * r, z))
     };
     let super_radius = |angle: f32| {
         let a = p.symmetry.round() * angle * 0.25;
@@ -889,7 +896,7 @@ mod tests {
 
     #[test]
     fn estimates_are_upper_bounds() {
-        for pattern in RecursivePattern::ALL {
+        for pattern in RecursivePattern::ALL.into_iter().filter(|p| p.is_shape()) {
             for levels in [3, 7] {
                 let p = params(pattern, levels);
                 let geometry = generate(&p);

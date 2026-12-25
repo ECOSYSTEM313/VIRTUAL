@@ -460,9 +460,10 @@ Unscheduled ideas worth keeping. None of these is committed work.
   path, treated as a live, non-seekable source like a camera. Add a
   stream-URL field beside the video-input controls, use low-latency demuxer
   options, and show the host address to enter in a phone streaming app.
-- **Generator control routing.** MIDI learn, OSC and LFO routes for
-  generator parameters. Today only the deck's own effects, transforms and
-  LFOs apply on top of a generator. See [Generators](GENERATORS.md).
+- **Generators on the graphics card.** They are drawn by the processor today,
+  which limits several heavy ones at 1080p60. MIDI, OSC and the generator's own
+  modulators already reach its controls; the deck's LFO routes do not. See
+  [Generators](GENERATORS.md).
 - **Effect packages:**
   - *Slit-scan.* Temporal strips by position or luminance, using the
     history texture.

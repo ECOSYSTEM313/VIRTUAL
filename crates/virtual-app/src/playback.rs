@@ -84,7 +84,7 @@ impl State {
             {
                 self.seek_deck(deck);
             }
-            self.sync_generator(deck);
+            self.sync_generator(deck, now);
             let generation = self.playback_generations[index];
             while let Ok(event) = self.decoders[index].try_event() {
                 match event {
@@ -175,19 +175,23 @@ impl State {
             else {
                 continue;
             };
-            if let FrameSelection::Advanced(frame) = self.schedulers[index].select(target)
-                && let Err(error) =
-                    self.compositor
-                        .upload(&self.gpu.device, &self.gpu.queue, index, &frame.payload)
-            {
-                log::error!("deck {} upload failed: {error}", deck.label());
+            if let FrameSelection::Advanced(frame) = self.schedulers[index].select(target) {
+                match self.compositor.upload(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    index,
+                    &frame.payload,
+                ) {
+                    Ok(()) => self.presented_generations[index] = Some(generation),
+                    Err(error) => log::error!("deck {} upload failed: {error}", deck.label()),
+                }
             }
         }
     }
 
-    /// Forwards in-place UI edits and the live audio bands to a generator
+    /// Forwards in-place UI edits, live sound and tempo to a generator
     /// deck's worker. Both are non-blocking.
-    fn sync_generator(&mut self, deck: DeckId) {
+    fn sync_generator(&mut self, deck: DeckId, now: Instant) {
         let index = deck.index();
         let DeckState::Generator(settings) = &self.mixer.deck(deck).state else {
             self.generator_sent[index] = None;
@@ -197,14 +201,23 @@ impl State {
             self.decoders[index].update_generator(settings.clone());
             self.generator_sent[index] = Some(settings.clone());
         }
-        if settings.audio_amount > 0.0 {
-            let analysis = self.audio_snapshot.analysis;
-            self.decoders[index].set_generator_audio(virtual_generate::AudioBands {
+        let analysis = self.audio_snapshot.analysis;
+        let input = virtual_generate::GeneratorInput {
+            bands: virtual_generate::AudioBands {
                 bass: analysis.bass,
                 mid: analysis.mid,
                 high: analysis.high,
-            });
+            },
+            // The same clock as LFOs, launches and the beat lamps.
+            beat: self.tempo.beat_at(
+                now.saturating_duration_since(self.performance_started)
+                    .as_secs_f64(),
+            ),
+            bpm: self.tempo.bpm() as f32,
+            ..Default::default()
         }
+        .with_sound(&self.audio_visual.spectrum_db, &self.audio_visual.scope);
+        self.decoders[index].set_generator_input(&input);
     }
 
     pub(crate) fn sync_clip_range(&mut self, deck: DeckId) {

@@ -10,6 +10,7 @@ use virtual_core::{AUDIO_MOD_SOURCES, SPECTRUM_BANDS};
 use virtual_hap::CompressedPlaneFormat;
 use virtual_media::{RgbaFrame, VideoFramePayload};
 
+use crate::crossing::{CrossingTargets, DeckCrossing, PICTURES};
 use crate::deck_effect::{DeckEffectPass, DeckEffectRuntime};
 use crate::{CompressedTexture, DeckPackageSlot, UploadError};
 
@@ -1388,7 +1389,11 @@ pub struct FourDeckCompositor {
     globals: wgpu::Buffer,
     transparent: TextureResource,
     opaque_alpha: TextureResource,
-    sources: [Option<DeckSource>; 4],
+    /// Each deck's pictures and the one its layer draws. Picture 0 is the
+    /// deck's decoder; the others serve transitions and starting decoders.
+    sources: [[Option<DeckSource>; PICTURES]; 4],
+    pictures: [usize; 4],
+    crossing_targets: Option<CrossingTargets>,
     bind_group: Option<wgpu::BindGroup>,
     deck_effects: DeckEffectRuntime,
     deck_package_targets: Option<DeckPackageTargets>,
@@ -1496,7 +1501,9 @@ impl FourDeckCompositor {
             globals,
             transparent,
             opaque_alpha,
-            sources: std::array::from_fn(|_| None),
+            sources: Default::default(),
+            pictures: [0; 4],
+            crossing_targets: None,
             bind_group: None,
             deck_effects,
             deck_package_targets: None,
@@ -1609,7 +1616,19 @@ impl FourDeckCompositor {
         deck: usize,
         payload: &VideoFramePayload,
     ) -> Result<(), MixerUploadError> {
-        if deck >= 4 {
+        self.upload_picture(device, queue, deck, 0, payload)
+    }
+
+    /// Fill one of a deck's pictures without changing which one it shows.
+    pub fn upload_picture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        deck: usize,
+        picture: usize,
+        payload: &VideoFramePayload,
+    ) -> Result<(), MixerUploadError> {
+        if deck >= 4 || picture >= PICTURES {
             return Err(MixerUploadError::InvalidDeck(deck));
         }
         if let VideoFramePayload::Rgba8(frame) = payload
@@ -1620,7 +1639,7 @@ impl FourDeckCompositor {
                     },
                 secondary: None,
                 kind: 0,
-            }) = self.sources[deck].as_mut()
+            }) = self.sources[deck][picture].as_mut()
             && *extent == frame.extent
         {
             validate_rgba(frame)?;
@@ -1628,7 +1647,7 @@ impl FourDeckCompositor {
             return Ok(());
         }
         if let VideoFramePayload::BlockCompressed(frame) = payload
-            && let Some(source) = self.sources[deck].as_mut()
+            && let Some(source) = self.sources[deck][picture].as_mut()
             && update_hap_source(queue, source, frame)?
         {
             return Ok(());
@@ -1674,16 +1693,112 @@ impl FourDeckCompositor {
                 }
             }
         };
-        self.sources[deck] = Some(source);
+        self.sources[deck][picture] = Some(source);
         self.bind_group = None;
         Ok(())
     }
 
+    /// Drop the picture of a deck's decoder. Its other pictures stay, so a
+    /// deck can keep showing one while its decoder restarts.
     pub fn clear_deck(&mut self, deck: usize) {
-        if deck < 4 {
-            self.sources[deck] = None;
+        self.clear_picture(deck, 0);
+    }
+
+    pub fn clear_picture(&mut self, deck: usize, picture: usize) {
+        if deck < 4 && picture < PICTURES && self.sources[deck][picture].take().is_some() {
             self.bind_group = None;
         }
+    }
+
+    /// Choose the picture each deck's layer draws.
+    pub fn show_pictures(&mut self, pictures: [usize; 4]) {
+        let pictures = pictures.map(|picture| picture.min(PICTURES - 1));
+        if self.pictures != pictures {
+            self.pictures = pictures;
+            self.bind_group = None;
+        }
+    }
+
+    fn source(&self, deck: usize) -> Option<&DeckSource> {
+        self.sources[deck][self.pictures[deck]].as_ref()
+    }
+
+    /// Create what [`Self::draw_crossings`] needs, ahead of the first frame
+    /// that needs it. Needs the output size to be set.
+    pub fn prepare_crossings(&mut self, device: &wgpu::Device) -> bool {
+        let Some(extent) = self.deck_package_targets.as_ref().map(|t| t.extent) else {
+            return false;
+        };
+        if self
+            .crossing_targets
+            .as_ref()
+            .is_none_or(|targets| targets.extent != extent)
+        {
+            self.crossing_targets = Some(CrossingTargets::new(device, extent, self.output_format));
+        }
+        true
+    }
+
+    /// Draw the mix with some decks part way between two pictures. It costs
+    /// one composite per combination of sides, two to the number of
+    /// crossings, and submits its own work: `target` is finished by whatever
+    /// the caller submits next. Decks that are not crossing show the picture
+    /// chosen with [`Self::show_pictures`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_crossings(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        params: MixerParams,
+        deck_packages: &[DeckPackageSlot; 4],
+        crossings: &[DeckCrossing],
+    ) {
+        let shown = self.pictures;
+        let crossings = &crossings[..crossings.len().min(4)];
+        if crossings.is_empty() || !self.prepare_crossings(device) {
+            let mut params = params;
+            let mut pictures = shown;
+            crate::crossing::place(crossings, usize::MAX, &mut params, &mut pictures);
+            self.show_pictures(pictures);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            self.draw_with_deck_packages(
+                device,
+                queue,
+                &mut encoder,
+                target,
+                params,
+                deck_packages,
+            );
+            queue.submit([encoder.finish()]);
+            self.show_pictures(shown);
+            return;
+        }
+        let targets = self.crossing_targets.take().expect("prepared above");
+        for sides in 0..1_usize << crossings.len() {
+            let mut params = params;
+            let mut pictures = shown;
+            crate::crossing::place(crossings, sides, &mut params, &mut pictures);
+            self.show_pictures(pictures);
+            // The mixer's settings live in one buffer, so each side is
+            // submitted before the next is written.
+            let mut encoder = device.create_command_encoder(&Default::default());
+            self.draw_with_deck_packages(
+                device,
+                queue,
+                &mut encoder,
+                &targets.side_view,
+                params,
+                deck_packages,
+            );
+            targets.add_side(queue, &mut encoder, crossings, sides);
+            queue.submit([encoder.finish()]);
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        targets.finish(&mut encoder, target);
+        queue.submit([encoder.finish()]);
+        self.crossing_targets = Some(targets);
+        self.show_pictures(shown);
     }
 
     pub fn draw(
@@ -1707,9 +1822,7 @@ impl FourDeckCompositor {
         params: MixerParams,
         deck_packages: &[DeckPackageSlot; 4],
     ) {
-        let kinds = std::array::from_fn(|index| {
-            self.sources[index].as_ref().map_or(0, |source| source.kind)
-        });
+        let kinds = std::array::from_fn(|index| self.source(index).map_or(0, |source| source.kind));
         let effects = params.effects.map(DeckEffects::sanitized);
         let transforms = params.transforms.map(DeckTransform::sanitized);
         let any_solo = params.solo.into_iter().any(|solo| solo);
@@ -1729,7 +1842,7 @@ impl FourDeckCompositor {
             package_stats.selected += 1;
             if !deck_packages[index].active() {
                 package_stats.bypassed_or_dry += 1;
-            } else if params.blackout || levels[index] <= 0.0 || self.sources[index].is_none() {
+            } else if params.blackout || levels[index] <= 0.0 || self.source(index).is_none() {
                 package_stats.culled_invisible += 1;
             } else if !targets_ready
                 || !self
@@ -1747,7 +1860,7 @@ impl FourDeckCompositor {
                 targets_ready
                     && !params.blackout
                     && levels[index] > 0.0
-                    && self.sources[index].is_some()
+                    && self.source(index).is_some()
                     && deck_packages[index].active()
                     && self
                         .deck_effects
@@ -1882,8 +1995,8 @@ impl FourDeckCompositor {
                     pass.set_bind_group(0, source_bind_group, &[]);
                     pass.draw(0..3, 0..1);
                 }
-                let source_extent = self.sources[index]
-                    .as_ref()
+                let source_extent = self
+                    .source(index)
                     .map_or([1, 1], |source| source.primary.extent());
                 let package_executed = self.deck_effects.draw(
                     queue,
@@ -1971,14 +2084,12 @@ impl FourDeckCompositor {
     }
 
     fn primary_view(&self, index: usize) -> &wgpu::TextureView {
-        self.sources[index]
-            .as_ref()
+        self.source(index)
             .map_or(self.transparent.view(), |source| source.primary.view())
     }
 
     fn alpha_view(&self, index: usize) -> &wgpu::TextureView {
-        self.sources[index]
-            .as_ref()
+        self.source(index)
             .and_then(|source| source.secondary.as_ref())
             .map_or(self.opaque_alpha.view(), TextureResource::view)
     }

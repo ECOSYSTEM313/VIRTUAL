@@ -137,7 +137,32 @@ pub(super) fn slider_row(
         ui.spacing_mut().slider_width = (row - name - VALUE_WIDTH - 12.0).max(48.0);
         ui.spacing_mut().interact_size.x = VALUE_WIDTH - 4.0;
         ui.spacing_mut().button_padding.x = 4.0;
-        ui.add(slider.max_decimals(3))
+        // Clamp edits only: otherwise egui writes the rounded value back every
+        // time it draws, which reads as a hand on whatever is being faded or
+        // modulated.
+        ui.add(slider.max_decimals(3).clamping(egui::SliderClamping::Edits))
+    })
+    .inner
+}
+
+/// A slider whose value is one of a list of names. The name keeps to its own
+/// column: a long one must not push the row, and its window, wider.
+pub(super) fn named_slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    slider: egui::Slider<'_>,
+    value: &str,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        let row = ui.available_width();
+        let name = (row * 0.34).clamp(64.0, 132.0);
+        let shown = (row * 0.32).clamp(VALUE_WIDTH, 132.0);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        label_cell(ui, label, name);
+        ui.spacing_mut().slider_width = (row - name - shown - 12.0).max(48.0);
+        let response = ui.add(slider.show_value(false));
+        label_cell(ui, value, shown);
+        response
     })
     .inner
 }

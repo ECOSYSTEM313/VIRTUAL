@@ -525,6 +525,8 @@ impl State {
 
     /// Play pool media on a deck from `position`, without involving a clip
     /// slot. The deck stops claiming whichever grid clip it showed before.
+    /// Master effect history is the caller's to reset: a transition carries
+    /// trails across the launch.
     pub(crate) fn launch_pool_movie(
         &mut self,
         deck: DeckId,
@@ -535,7 +537,6 @@ impl State {
     ) {
         let index = deck.index();
         self.stop_camera_recording(deck);
-        self.master_effect_processor.reset_history();
         self.clips
             .remember_position(deck, self.transports[index].position);
         self.clips.deactivate(deck);

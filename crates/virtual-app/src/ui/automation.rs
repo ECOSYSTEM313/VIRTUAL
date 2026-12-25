@@ -342,7 +342,10 @@ fn draw_canvas(
         rect: rect.shrink(6.0),
         range,
     };
+    // egui may run a frame twice; grabbing again would leave a second point
+    // where the drag began.
     if response.drag_started_by(egui::PointerButton::Primary)
+        && ui.ctx().current_pass_index() == 0
         && let Some(origin) = ui.input(|input| input.pointer.press_origin())
     {
         *selected = plot.grab(lane, origin);

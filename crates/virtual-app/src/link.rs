@@ -79,7 +79,9 @@ impl super::State {
             self.publish_osc_value(&crate::osc::osc_address("/tempo"), bpm as f32);
         }
         self.tempo.set_bpm(bpm, elapsed);
-        self.launches.anchor_clock(&mut self.tempo, beat, elapsed);
+        if self.launches.anchor_clock(&mut self.tempo, beat, elapsed) {
+            self.ui.cues.runner.resync(self.tempo, elapsed);
+        }
         self.midi_clock_status = if self.ui.link_peers == 0 {
             "Link enabled · waiting for peers"
         } else {

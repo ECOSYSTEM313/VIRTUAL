@@ -3,6 +3,7 @@
 //! Knows nothing about winit or egui: the surface is created from an opaque
 //! `wgpu::SurfaceTarget`, so the windowing layer stays in `virtual-app`.
 
+mod crossing;
 mod deck_effect;
 pub mod effect_manifest;
 pub mod gpu;
@@ -13,6 +14,7 @@ pub mod readback;
 pub mod triangle;
 pub mod upload;
 
+pub use crossing::{CrossingShape, CrossingSide, DeckCrossing, PICTURES};
 pub use deck_effect::{
     DECK_EFFECT_PARAMETER_CAPACITY, DECK_PACKAGE_MODULATION_ROUTES, DeckPackageModulationRoute,
     DeckPackageSlot,

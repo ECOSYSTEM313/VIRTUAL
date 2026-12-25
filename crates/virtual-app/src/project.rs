@@ -3,19 +3,20 @@ use virtual_core::{
     ClipAutomation, ClipAutomationLane, ClockSource, ControlTarget, CurveType, MappingMode,
     MidiBinding, MidiMapper, MidiMessage, MidiMessageKind, Quantization,
 };
-use virtual_generate::{GeneratorSettings, RecursivePattern};
+use virtual_generate::{GeneratorSettings, ModSource, Modulator, RecursivePattern};
 use virtual_io::{
     AudioAnalysisProject, AudioInputProject, AudioMapModeProject, AudioMappingProject,
     AutomationCurveProject, AutomationKeyframeProject, AutomationLaneProject, BlendModeProject,
     CameraProject, ClipAutomationProject, ClipLaunchModeProject, ClipPlaybackProject,
-    ClockSourceProject, ControlTargetProject, CrossfadeBusProject,
+    ClockSourceProject, ControlTargetProject, CrossfadeBusProject, DeckMixProject,
     DeckPackageModulationRouteProject, DeckPackageProject, DeckProject, EffectGroupProject,
     EffectParameterValueProject, EffectProject, EffectSlotProject, EffectTargetProject,
-    EndModeProject, GeneratorProject, LfoProject, LfoWaveformProject, MappingModeProject,
-    MasterEffectKindProject, MasterEffectSlotProject, MasterEffectsProject, MasterLfoProject,
-    MasterModulationProject, MasterModulationRouteProject, MidiClockProject, MidiMappingProject,
-    MidiMessageProject, ModRouteProject, OutputProject, ProjectFile, ProjectSettings,
-    QuantizationProject, SourceModeProject, ThemeProject, TransformProject, TransportProject,
+    EndModeProject, GeneratorLookProject, GeneratorModulatorProject, GeneratorProject, LfoProject,
+    LfoWaveformProject, MappingModeProject, MasterEffectKindProject, MasterEffectSlotProject,
+    MasterEffectsProject, MasterLfoProject, MasterModulationProject, MasterModulationRouteProject,
+    MidiClockProject, MidiMappingProject, MidiMessageProject, ModRouteProject, OutputProject,
+    ProjectFile, ProjectSettings, QuantizationProject, SnapshotProject, SourceModeProject,
+    ThemeProject, TransformProject, TransportProject,
 };
 use virtual_media::{
     CLIPS_PER_DECK, CameraConfig, CameraDevice, ClipAddress, ClipBank, ClipLaunchMode,
@@ -28,6 +29,7 @@ use virtual_render::{
     MasterModulationRoute, ModulationRoute, SourceMode,
 };
 
+use crate::mix::{DeckMix, MasterMix, Mix, Snapshot};
 use crate::ui::UiState;
 
 pub struct ProjectSessionMetadata<'a> {
@@ -55,6 +57,19 @@ pub fn snapshot(
             .collect(),
         active_sequence: ui.active_sequence,
         media: ui.media_pool.to_project(),
+        cues: ui.cues.list.clone(),
+        snapshots: ui.cues.snapshots.iter().map(snapshot_to_project).collect(),
+        checklist: ui.preflight.items.clone(),
+        generator_looks: ui
+            .generator_studio
+            .looks
+            .iter()
+            .map(|look| GeneratorLookProject {
+                id: look.id,
+                name: look.name.clone(),
+                settings: generator_to_project(&look.settings),
+            })
+            .collect(),
         project_id: session.project_id.to_owned(),
         takes: session.takes,
         graph: Some(session.graph),
@@ -334,6 +349,24 @@ pub fn generator_from_project(project: &GeneratorProject) -> GeneratorSettings {
         trace_length: project.trace_length,
         trace_speed: project.trace_speed,
         trace_spread: project.trace_spread,
+        flow_speed: project.flow_speed,
+        glow: project.glow,
+        kaleidoscope: project.kaleidoscope,
+        palette: project.palette,
+        beat_pulse: project.beat_pulse,
+        tempo_sync: project.tempo_sync,
+        modulators: std::array::from_fn(|index| {
+            project
+                .modulators
+                .get(index)
+                .map(|modulator| Modulator {
+                    source: ModSource::from_id(&modulator.source).unwrap_or_default(),
+                    target: modulator.target,
+                    amount: modulator.amount,
+                    beats: modulator.beats,
+                })
+                .unwrap_or_default()
+        }),
     }
     .sanitized()
 }
@@ -389,6 +422,26 @@ pub fn generator_to_project(settings: &GeneratorSettings) -> GeneratorProject {
         trace_length: settings.trace_length,
         trace_speed: settings.trace_speed,
         trace_spread: settings.trace_spread,
+        flow_speed: settings.flow_speed,
+        glow: settings.glow,
+        kaleidoscope: settings.kaleidoscope,
+        palette: settings.palette,
+        beat_pulse: settings.beat_pulse,
+        tempo_sync: settings.tempo_sync,
+        modulators: if settings.modulators == GeneratorSettings::default().modulators {
+            Vec::new()
+        } else {
+            settings
+                .modulators
+                .iter()
+                .map(|modulator| GeneratorModulatorProject {
+                    source: modulator.source.id().to_owned(),
+                    target: modulator.target,
+                    amount: modulator.amount,
+                    beats: modulator.beats,
+                })
+                .collect()
+        },
     }
 }
 
@@ -440,6 +493,26 @@ pub fn apply_master(project: &ProjectFile, ui: &mut UiState) {
     ui.active_sequence = project.active_sequence.min(ui.parked.len());
     ui.media_pool = crate::pool::MediaPool::from_project(&project.media);
     ui.session_editor = Default::default();
+    ui.preflight = crate::ui::preflight::PreflightState::new(project.checklist.clone());
+    ui.generator_studio.replace_looks(
+        project
+            .generator_looks
+            .iter()
+            .map(|look| crate::ui::generator::SavedLook {
+                id: look.id,
+                name: look.name.clone(),
+                settings: generator_from_project(&look.settings),
+            })
+            .collect(),
+    );
+    ui.cues = crate::ui::cues::CueState::new(
+        project.cues.clone(),
+        project
+            .snapshots
+            .iter()
+            .map(snapshot_from_project)
+            .collect(),
+    );
     ui.bpm = project.settings.bpm;
     ui.quantization = quantization_from_project(project.settings.quantization);
     ui.crossfader = project.settings.crossfader;
@@ -637,26 +710,7 @@ pub fn apply_deck(
     mixer: &mut FourDeckMixer,
     ui: &mut UiState,
 ) -> DeckTransport {
-    let live = mixer.deck_mut(deck);
-    live.level = project.level;
-    live.bus = match project.bus {
-        CrossfadeBusProject::Left => CrossfadeBus::Left,
-        CrossfadeBusProject::Right => CrossfadeBus::Right,
-    };
-    ui.solo[deck.index()] = project.solo;
-    ui.bypassed[deck.index()] = project.bypassed;
-    ui.effects[deck.index()] = effect_from_project(&project.effects);
-    ui.deck_packages[deck.index()] = deck_package_from_project(&project.package);
-    ui.transforms[deck.index()] = transform_from_project(project.transform);
-    ui.blend_modes[deck.index()] = blend_mode_from_project(project.blend_mode);
-    let mut lfos = DeckLfos::default();
-    for (destination, source) in lfos.lanes.iter_mut().zip(&project.lfos) {
-        *destination = lfo_from_project(source);
-    }
-    for (destination, source) in lfos.routes.iter_mut().zip(&project.mod_routes) {
-        *destination = route_from_project(source);
-    }
-    ui.lfos[deck.index()] = lfos;
+    deck_mix_from_project(&DeckMixProject::from_deck(project)).apply(ui, mixer, deck);
     DeckTransport {
         playing: project.transport.playing,
         frozen: project.transport.frozen,
@@ -668,6 +722,93 @@ pub fn apply_deck(
         position: project.transport.position.max(0.0),
         duration: None,
         in_point: 0.0,
+    }
+}
+
+fn deck_mix_from_project(project: &DeckMixProject) -> DeckMix {
+    let mut lfos = DeckLfos::default();
+    for (destination, source) in lfos.lanes.iter_mut().zip(&project.lfos) {
+        *destination = lfo_from_project(source);
+    }
+    for (destination, source) in lfos.routes.iter_mut().zip(&project.mod_routes) {
+        *destination = route_from_project(source);
+    }
+    DeckMix {
+        level: project.level,
+        bus: match project.bus {
+            CrossfadeBusProject::Left => CrossfadeBus::Left,
+            CrossfadeBusProject::Right => CrossfadeBus::Right,
+        },
+        solo: project.solo,
+        bypassed: project.bypassed,
+        transform: transform_from_project(project.transform),
+        blend_mode: blend_mode_from_project(project.blend_mode),
+        effects: effect_from_project(&project.effects),
+        package: deck_package_from_project(&project.package),
+        lfos,
+    }
+}
+
+fn deck_mix_to_project(mix: &DeckMix) -> DeckMixProject {
+    DeckMixProject {
+        level: mix.level,
+        bus: match mix.bus {
+            CrossfadeBus::Left => CrossfadeBusProject::Left,
+            CrossfadeBus::Right => CrossfadeBusProject::Right,
+        },
+        solo: mix.solo,
+        bypassed: mix.bypassed,
+        transform: transform_to_project(mix.transform),
+        blend_mode: blend_mode_to_project(mix.blend_mode),
+        effects: effect_to_project(mix.effects),
+        package: deck_package_to_project(&mix.package),
+        lfos: mix.lfos.lanes.into_iter().map(lfo_to_project).collect(),
+        mod_routes: mix.lfos.routes.into_iter().map(route_to_project).collect(),
+    }
+}
+
+pub(crate) fn snapshot_to_project(snapshot: &Snapshot) -> SnapshotProject {
+    let master = &snapshot.mix.master;
+    SnapshotProject {
+        id: snapshot.id,
+        name: snapshot.name.clone(),
+        scope: snapshot.scope,
+        crossfader: master.crossfader,
+        equal_power: master.equal_power,
+        master_opacity: master.opacity,
+        layer_order: master.layer_order,
+        pinned_deck: master.pinned_deck.map(|deck| deck.index() as u8),
+        master_effects: master_effects_to_project(&master.effects),
+        master_modulation: master_modulation_to_project(master.modulation),
+        decks: snapshot.mix.decks.iter().map(deck_mix_to_project).collect(),
+    }
+}
+
+/// A validated project's snapshots always have four decks.
+pub(crate) fn snapshot_from_project(project: &SnapshotProject) -> Snapshot {
+    Snapshot {
+        id: project.id,
+        name: project.name.clone(),
+        scope: project.scope,
+        mix: Mix {
+            decks: std::array::from_fn(|index| {
+                project.decks.get(index).map_or_else(
+                    || deck_mix_from_project(&DeckMixProject::from_deck(&DeckProject::default())),
+                    deck_mix_from_project,
+                )
+            }),
+            master: MasterMix {
+                crossfader: project.crossfader,
+                equal_power: project.equal_power,
+                opacity: project.master_opacity,
+                layer_order: virtual_render::sanitized_layer_order(project.layer_order),
+                pinned_deck: project
+                    .pinned_deck
+                    .and_then(|deck| DeckId::ALL.get(usize::from(deck)).copied()),
+                effects: master_effects_from_project(&project.master_effects),
+                modulation: master_modulation_from_project(&project.master_modulation),
+            },
+        },
     }
 }
 
@@ -1220,6 +1361,8 @@ fn target_to_project(target: ControlTarget) -> ControlTargetProject {
         ControlTarget::DeckLayerDown(deck) => ControlTargetProject::DeckLayerDown { deck },
         ControlTarget::LayerReset => ControlTargetProject::LayerReset,
         ControlTarget::UiButton(key) => ControlTargetProject::UiButton { key },
+        ControlTarget::Cue(control) => ControlTargetProject::Cue { control },
+        ControlTarget::SnapshotRecall(index) => ControlTargetProject::SnapshotRecall { index },
         ControlTarget::ClipLaunch { deck, slot } => ControlTargetProject::ClipLaunch { deck, slot },
         ControlTarget::SceneLaunch(slot) => ControlTargetProject::SceneLaunch { slot },
         ControlTarget::EffectParameter {
@@ -1291,6 +1434,8 @@ fn target_from_project(target: ControlTargetProject) -> ControlTarget {
         ControlTargetProject::UiButton { key } => ControlTarget::UiButton(key),
         ControlTargetProject::ClipLaunch { deck, slot } => ControlTarget::ClipLaunch { deck, slot },
         ControlTargetProject::SceneLaunch { slot } => ControlTarget::SceneLaunch(slot),
+        ControlTargetProject::Cue { control } => ControlTarget::Cue(control),
+        ControlTargetProject::SnapshotRecall { index } => ControlTarget::SnapshotRecall(index),
         ControlTargetProject::EffectParameter {
             deck,
             effect,
@@ -1553,6 +1698,131 @@ mod tests {
         assert_eq!(restored.audio_channel, Some(5));
         assert_eq!(restored.audio_analysis.band_gains_db[7], 9.5);
         assert_eq!(restored.audio_map, ui.audio_map);
+    }
+
+    #[test]
+    fn kept_generator_looks_survive_saving_and_opening() {
+        use crate::ui::generator::SavedLook;
+        let mut settings = virtual_generate::LOOKS[0].settings(&GeneratorSettings::default());
+        settings.modulators[1] = Modulator {
+            source: ModSource::Steps,
+            target: 12,
+            amount: -0.4,
+            beats: 16.0,
+        };
+        let mut ui = UiState::default();
+        let look = |id, name: &str, settings: &GeneratorSettings| SavedLook {
+            id,
+            name: name.into(),
+            settings: settings.clone(),
+        };
+        ui.generator_studio.replace_looks(vec![
+            look(7, "Opener", &settings),
+            look(8, "Plain", &GeneratorSettings::default()),
+        ]);
+        let project = snapshot(
+            &ui,
+            &FourDeckMixer::default(),
+            &ClipBank::default(),
+            &[DeckTransport::default(); 4],
+            &MidiMapper::default(),
+            &std::array::from_fn(|_| None),
+            ProjectSessionMetadata {
+                project_id: "0123456789abcdef0123456789abcdef",
+                takes: Vec::new(),
+                graph: Default::default(),
+                random_seeds: Default::default(),
+            },
+        );
+        project.validate().expect("looks validate");
+        let text = serde_json::to_string(&project).unwrap();
+        let project: ProjectFile = serde_json::from_str(&text).unwrap();
+        let mut restored = UiState::default();
+        apply_master(&project, &mut restored);
+        assert_eq!(restored.generator_studio.looks, ui.generator_studio.looks);
+
+        let mut twins = project.clone();
+        twins.generator_looks[1].id = 7;
+        assert!(twins.validate().is_err());
+        let mut broken = project.clone();
+        broken.generator_looks[0].settings.resolution = [0, 720];
+        assert!(broken.validate().is_err());
+        // A modulator from a newer build is switched off, not guessed at.
+        let mut newer = project;
+        newer.generator_looks[0].settings.modulators[1].source = "from_the_future".into();
+        newer.validate().unwrap();
+        let loaded = generator_from_project(&newer.generator_looks[0].settings);
+        assert_eq!(loaded.modulators[1].source, ModSource::Off);
+        assert_eq!(loaded.modulators[0], settings.modulators[0]);
+    }
+
+    #[test]
+    fn cues_and_snapshots_survive_saving_and_opening() {
+        use virtual_core::cue::{CueAction, CueStart};
+        let mut ui = UiState::default();
+        let mut mixer = FourDeckMixer::default();
+        ui.crossfader = 0.7;
+        ui.pinned_deck = Some(DeckId::ALL[1]);
+        ui.layer_order = [2, 0, 3, 1];
+        ui.effects[2].bloom = 0.4;
+        ui.transforms[3].rotation = 0.25;
+        ui.lfos[1].lanes[2].enabled = true;
+        ui.solo[0] = true;
+        ui.master_effects.slots[0].kind = MasterEffectKind::Blur;
+        mixer.deck_mut(DeckId::ALL[0]).level = 0.3;
+        let stored = Snapshot {
+            id: 4,
+            name: "Look".into(),
+            scope: virtual_io::SnapshotScopeProject {
+                motion: false,
+                decks: [true, false, true, true],
+                ..Default::default()
+            },
+            mix: Mix::capture(&ui, &mixer),
+        };
+        // The show has moved on since: the snapshot must not follow it.
+        ui.crossfader = 0.1;
+        ui.effects[2].bloom = 0.0;
+        ui.cues.snapshots.push(stored.clone());
+        let id = ui.cues.list.insert(None).unwrap();
+        let cue = &mut ui.cues.list.cues[0];
+        cue.start = CueStart::Bar;
+        cue.follow = Some(2.5);
+        cue.at_frame = Some(90);
+        cue.actions = vec![
+            CueAction::Snapshot { id: 4 },
+            CueAction::TimelinePlay { from: None },
+            CueAction::LaunchClip { deck: 3, slot: 7 },
+        ];
+        let project = snapshot(
+            &ui,
+            &mixer,
+            &ClipBank::default(),
+            &[DeckTransport::default(); 4],
+            &MidiMapper::default(),
+            &std::array::from_fn(|_| None),
+            ProjectSessionMetadata {
+                project_id: "0123456789abcdef0123456789abcdef",
+                takes: Vec::new(),
+                graph: Default::default(),
+                random_seeds: Default::default(),
+            },
+        );
+        project.validate().expect("cues validate");
+        let text = serde_json::to_string(&project).unwrap();
+        let project: ProjectFile = serde_json::from_str(&text).unwrap();
+        let mut restored = UiState::default();
+        apply_master(&project, &mut restored);
+        assert_eq!(restored.cues.list, ui.cues.list);
+        assert_eq!(restored.cues.snapshots, [stored]);
+        assert_eq!(restored.cues.runner.standby(), Some(id));
+        // Two snapshots that share an id could not be told apart.
+        let mut twins = project.clone();
+        twins.snapshots.push(twins.snapshots[0].clone());
+        assert!(twins.validate().is_err());
+        let mut broken = project;
+        broken.snapshots[0].decks.pop();
+        assert!(broken.validate().is_err());
     }
 
     #[test]
