@@ -10,6 +10,7 @@
 use virtual_io::{ThemeAppearanceProject, ThemeProject};
 use virtual_media::DeckId;
 
+pub mod fonts;
 mod presets;
 mod text_outline;
 pub use text_outline::outline_text;
@@ -83,8 +84,10 @@ fn blend(a: egui::Color32, b: egui::Color32, amount: f32) -> egui::Color32 {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ThemePreset {
-    /// The original operator look: cold cyan on blue-black.
+    /// Neutral greys, so the interface never tints how footage reads.
     #[default]
+    Graphite,
+    /// The original operator look: cold cyan on blue-black.
     Nocturne,
     Ultraviolet,
     Ember,
@@ -94,7 +97,8 @@ pub enum ThemePreset {
 }
 
 impl ThemePreset {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Graphite,
         Self::Nocturne,
         Self::Ultraviolet,
         Self::Ember,
@@ -104,6 +108,7 @@ impl ThemePreset {
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Graphite => "Graphite",
             Self::Nocturne => "Nocturne",
             Self::Ultraviolet => "Ultraviolet",
             Self::Ember => "Ember",
@@ -115,6 +120,7 @@ impl ThemePreset {
     /// Stable identifier written into project files.
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Graphite => "graphite",
             Self::Nocturne => "nocturne",
             Self::Ultraviolet => "ultraviolet",
             Self::Ember => "ember",
@@ -130,6 +136,35 @@ impl ThemePreset {
     pub fn palette(self) -> ThemePalette {
         let rgb = egui::Color32::from_rgb;
         match self {
+            Self::Graphite => ThemePalette {
+                text: rgb(222, 224, 228),
+                muted_text: rgb(146, 150, 158),
+                strong_text: rgb(255, 255, 255),
+                selected_text: rgb(255, 255, 255),
+                grid_text: rgb(222, 224, 228),
+                text_outline: rgb(0, 0, 0),
+                outline_width: 1.0,
+                background: rgb(17, 18, 20),
+                surface: rgb(26, 27, 30),
+                control: rgb(43, 45, 50),
+                faint: rgb(32, 33, 37),
+                extreme: rgb(11, 12, 13),
+                code: rgb(21, 22, 25),
+                stroke: rgb(50, 52, 58),
+                accent: rgb(76, 141, 255),
+                secondary: rgb(154, 134, 240),
+                danger: rgb(239, 68, 80),
+                success: rgb(61, 196, 126),
+                warning: rgb(240, 173, 62),
+                idle: rgb(92, 96, 104),
+                deck: [
+                    rgb(82, 156, 255),
+                    rgb(178, 122, 245),
+                    rgb(244, 146, 72),
+                    rgb(64, 196, 148),
+                ],
+                dark: true,
+            },
             Self::Nocturne => ThemePalette {
                 text: rgb(236, 240, 248),
                 muted_text: rgb(165, 174, 192),
@@ -315,23 +350,23 @@ impl Density {
     fn item_spacing(self) -> egui::Vec2 {
         match self {
             Self::Compact => egui::vec2(6.0, 4.0),
-            Self::Cozy => egui::vec2(8.0, 7.0),
+            Self::Cozy => egui::vec2(8.0, 6.0),
             Self::Roomy => egui::vec2(10.0, 9.0),
         }
     }
 
     fn button_padding(self) -> egui::Vec2 {
         match self {
-            Self::Compact => egui::vec2(8.0, 4.0),
-            Self::Cozy => egui::vec2(10.0, 6.0),
+            Self::Compact => egui::vec2(7.0, 2.0),
+            Self::Cozy => egui::vec2(9.0, 4.0),
             Self::Roomy => egui::vec2(12.0, 8.0),
         }
     }
 
     fn interact_height(self) -> f32 {
         match self {
-            Self::Compact => 22.0,
-            Self::Cozy => 26.0,
+            Self::Compact => 20.0,
+            Self::Cozy => 24.0,
             Self::Roomy => 30.0,
         }
     }
@@ -464,7 +499,6 @@ impl ThemeState {
 
     pub fn palette(&self) -> ThemePalette {
         let mut p = self.preset.palette();
-        p.stroke = blend(p.stroke, p.text, 0.22);
         p.outline_width = self.appearance.element_outline;
         if let Some(accent) = self.accent_override {
             p.accent = accent;
@@ -731,7 +765,14 @@ fn apply(
     let mut style = (*ctx.style_of(theme)).clone();
 
     // Start from base font sizes so repeated edits never compound the scale.
-    style.text_styles = egui::Style::default().text_styles;
+    style.text_styles = [
+        (egui::TextStyle::Small, egui::FontId::proportional(11.0)),
+        (egui::TextStyle::Body, egui::FontId::proportional(13.0)),
+        (egui::TextStyle::Button, egui::FontId::proportional(12.5)),
+        (egui::TextStyle::Heading, fonts::semibold(ctx, 16.0)),
+        (egui::TextStyle::Monospace, egui::FontId::monospace(12.0)),
+    ]
+    .into();
     for font in style.text_styles.values_mut() {
         font.size *= appearance.text_scale;
     }
@@ -796,6 +837,13 @@ fn apply(
     style.visuals.menu_corner_radius =
         egui::CornerRadius::same(appearance.corner_radius.saturating_add(2));
     style.visuals.collapsing_header_frame = true;
+    style.visuals.slider_trailing_fill = true;
+    style.visuals.handle_shape = egui::style::HandleShape::Rect { aspect_ratio: 0.45 };
+    style.visuals.widgets.inactive.expansion = 0.0;
+    style.visuals.widgets.hovered.expansion = 0.0;
+    style.visuals.widgets.active.expansion = 0.0;
+    style.spacing.slider_rail_height = 4.0;
+    style.spacing.scroll = egui::style::ScrollStyle::thin();
 
     ctx.set_style_of(theme, style);
 }

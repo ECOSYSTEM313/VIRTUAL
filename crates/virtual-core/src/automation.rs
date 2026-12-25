@@ -17,6 +17,26 @@ pub const MAX_AUTOMATION_LANES: usize = 8;
 /// Keyframes one lane may hold.
 pub const MAX_AUTOMATION_KEYFRAMES: usize = 128;
 
+/// Whether an envelope may drive `target`.
+///
+/// A lane writes its value every frame, so only continuous controls qualify:
+/// a trigger would fire sixty times a second, and deck speed would bend the
+/// very clock the lane is read against.
+pub fn is_automatable(target: ControlTarget) -> bool {
+    match target {
+        ControlTarget::Crossfader
+        | ControlTarget::MasterOpacity
+        | ControlTarget::DeckLevel(_)
+        | ControlTarget::EffectParameter { .. }
+        | ControlTarget::DeckEffectParameter { .. }
+        | ControlTarget::MasterEffectParameter { .. } => true,
+        // Parameter 0 is the on/off switch.
+        ControlTarget::LfoParameter { parameter, .. }
+        | ControlTarget::ModRouteParameter { parameter, .. } => parameter > 0,
+        _ => false,
+    }
+}
+
 /// How a segment reaches the value of the keyframe that follows it.
 ///
 /// The curve belongs to the keyframe the segment *starts* at, which is what a
@@ -269,7 +289,18 @@ impl ClipAutomation {
         }
     }
 
+    /// Point lanes that drive deck `from` at deck `to`, for a clip that moved.
+    /// Lanes on the crossfader, master or a third deck are left alone.
+    pub fn retarget_deck(&mut self, from: u8, to: u8) {
+        for lane in &mut self.lanes {
+            if lane.target.deck() == Some(from) {
+                lane.target = lane.target.on_deck(to);
+            }
+        }
+    }
+
     pub fn sanitized(mut self) -> Self {
+        self.lanes.retain(|lane| is_automatable(lane.target));
         self.lanes.truncate(MAX_AUTOMATION_LANES);
         let mut seen = Vec::with_capacity(self.lanes.len());
         self.lanes.retain(|lane| {

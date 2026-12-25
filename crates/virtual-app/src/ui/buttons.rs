@@ -4,8 +4,10 @@
 //! `deck.0.eject`, hashed into [`ControlTarget::UiButton`]. In MIDI Map mode
 //! the button gets the same learn overlay as every other mappable control. A
 //! mapped press clicks the button the next time it is drawn; presses for
-//! buttons that are not on screen that frame (closed window, collapsed
-//! section, hidden in Show Mode) are dropped rather than replayed later.
+//! buttons that are not drawn that frame (closed window, collapsed section,
+//! hidden in Show Mode) are dropped rather than replayed later. Deck, clip and
+//! master pages that are merely on another tab are drawn off screen to take
+//! the press; see `Performance::deliver_hidden_presses`.
 //!
 //! The per-frame state lives in a thread local so wrapped buttons can sit in
 //! any draw function, inside closures that already borrow `UiState`.
@@ -74,6 +76,11 @@ pub(super) fn begin_frame(pending: BTreeSet<u64>, map: MidiMapUi) {
             actions: Vec::new(),
         };
     });
+}
+
+/// Whether a mapped press is still waiting for its button to be drawn.
+pub(super) fn presses_pending() -> bool {
+    FRAME.with(|frame| !frame.borrow().pending.is_empty())
 }
 
 /// Ends a UI frame, returning learn/clear actions and dropping unused presses.

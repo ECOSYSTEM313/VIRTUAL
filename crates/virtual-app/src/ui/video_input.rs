@@ -14,13 +14,12 @@ pub(super) fn draw_video_input(
 ) {
     ui.push_id(("video-input", deck.index()), |ui| {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut state.audvis_stream_selected, false, "Camera / capture card");
+            ui.selectable_value(&mut state.audvis_stream_selected, false, "Camera or capture card");
             ui.selectable_value(&mut state.audvis_stream_selected, true, "AudVis stream");
         });
         if state.audvis_stream_selected {
             ui.horizontal_wrapped(|ui| {
-                ui.strong("AudVis viewport stream");
-                ui.add(egui::DragValue::new(&mut state.audvis_stream_port)
+                                ui.add(egui::DragValue::new(&mut state.audvis_stream_port)
                     .range(1024..=65535).prefix("Port "));
                 if buttons::midi_button(ui, &format!("video_input.audvis.{}", deck.index()),
                     &format!("Deck {} · Listen for AudVis stream", deck.label()),
@@ -35,7 +34,7 @@ pub(super) fn draw_video_input(
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Video input · camera / capture card");
+            ui.label("Device");
             let selected = devices.iter().find(|device| device.id == state.camera_device_id);
             egui::ComboBox::from_id_salt("device")
                 .selected_text(selected.map_or(state.camera_device_id.as_str(), |device| device.label.as_str()))
@@ -81,7 +80,7 @@ pub(super) fn draw_video_input(
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Capture format");
+            ui.label("Format");
             egui::ComboBox::from_id_salt("resolution")
                 .selected_text(format!("{} × {}", state.camera_width, state.camera_height))
                 .show_ui(ui, |ui| {

@@ -65,6 +65,7 @@ cp "$release_dir/virtual" "$executable"
 cp "$project_root/packaging/macos/Info.plist" "$bundle/Contents/Info.plist"
 cp -R "$project_root/effects" "$bundle/Contents/Resources/effects"
 cp "$project_root/LICENSE" "$bundle/Contents/Resources/LICENSE"
+cp "$project_root/crates/virtual-app/assets/fonts/Inter-LICENSE.txt" "$bundle/Contents/Resources/Inter-LICENSE.txt"
 # Preserve the documentation hierarchy so README is an offline entry point.
 cp "$project_root/README.md" "$bundle/Contents/Resources/README.md"
 cp -R "$project_root/docs" "$bundle/Contents/Resources/docs"

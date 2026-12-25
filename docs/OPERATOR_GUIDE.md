@@ -87,30 +87,39 @@ cargo run --release -p virtual-app
 
 ## Preflight and Show Mode
 
-The rail beneath the application header summarizes output health, missing or
+The window is one top bar, one workspace and one status bar. The top bar holds
+the **File** menu, the workspace tabs (**Perform**, **Edit**, **Audio**,
+**Setup**), tempo and quantize, **MIDI**, **Theme**, **Show mode**, **Freeze**
+and **BLACKOUT**. In every workspace except Edit, the **Program** panel on the
+right keeps the live picture, crossfader, master, layers and output buttons in
+reach. Drag its edge to resize it.
+
+The left end of the status bar summarizes output health, missing or
 still-loading media, requested MIDI devices that have not connected, a
 requested audio input that is disconnected, rejected master or deck effect
 reloads and effect-registry errors, unsaved project changes, and saves that
-are still pending or have failed. **PREFLIGHT READY** means every one of these
+are still pending or have failed. **Ready for show** means every one of these
 is clear; audio, MIDI and OSC remain optional unless the project actually uses
-them. Hover **effect attention** to see which effect check failed.
+them. Hover it to see which effect check failed. The right end shows
+connection lamps and the frame rate.
 
-The toolbar, emergency controls and preflight rail sit outside the scrolling
-editor, so they stay on screen however far the editor is scrolled. Save
-progress and save failures appear there in both modes. A failure stays visible
-until the same file saves successfully or you press **Dismiss save error**.
+Both bars stay on screen however far a workspace is scrolled. Conditions that
+change what the controls do (a failed save, a frozen program, a timeline
+driving the decks, MIDI or audio mapping) appear on a strip under the top bar.
+A save failure stays there until the same file saves successfully or you press
+**Dismiss**.
 
-Press **Open output** in the toolbar to reopen the external program window
+Press **Open window** in the Program panel's Output card to reopen the external program window
 after closing it, restore it if minimized, or bring it forward. This button
 also remains available in Show Mode.
 
-Use **Lock output** beside it to prevent closing or disabling the output
-during a performance. **Unlock output** releases the lock. While locked,
+Use **Lock** beside it to prevent closing or disabling the output
+during a performance. **Unlock** releases the lock. While locked,
 window close requests (including closing the operator window), the `O` toggle,
 and setup or OSC output-disable requests are blocked. Both buttons remain
 available in Show Mode. The lock starts off each time the app launches.
 
-After setup and saving, press **SHOW MODE** in the top bar. Show Mode keeps
+After setup and saving, press **Show mode** in the top bar. Show Mode keeps
 clip and scene launches, deck transport, levels, solo/bypass, live per-deck
 effect sliders, compact master-effect bypass/wet cards, the A/B crossfader,
 master opacity, freeze and emergency blackout available. Custom cards keep the
@@ -122,21 +131,23 @@ effect-chain reordering and resets, modulation, package selection and advanced
 master-effect editing. Audio meters and response controls stay live, and so do
 video-input switching and camera recording, which are performance controls.
 **Save** (`Cmd/Ctrl+S`) and autosave keep working. The lock is enforced by the
-application, not only by hiding controls. Press **EXIT SHOW MODE** to return
+application, not only by hiding controls. Press **Show mode** again to return
 to preparation.
 The lock is deliberately temporary and is not stored in a project.
 
 Master freeze intentionally holds the exact final program frame. While it is
 active, deck FX, deletion and source changes are accepted but cannot appear on
-program output until freeze is released. A warning appears directly above the
-selected deck editor whenever this hold is active.
+program output until freeze is released. A warning appears under the top
+bar whenever this hold is active.
 
-The main workspace always renders the selected deck as the primary performance
-editor with its deck controls and FX visible. Click a **DECK A–D** row label in
-the clip grid—or any slot in that row—to change the selected editor. Setup and
-diagnostics start collapsed, and the remaining three full deck editors are
-available under **Other deck editors** when detailed side-by-side preparation
-is needed.
+**Perform** shows the clip grid with an inspector below it. Each deck row starts
+with the deck's select button, bus **A**/**B**, mute (**M**), solo (**S**) and
+level, so all four decks can be mixed without opening an editor. Click a deck
+letter, or any slot in its row, to point the inspector at that deck. Its tabs
+are **Deck** (source, transport, transform), **Clip & source** (trim, launch,
+envelopes, cameras, generators), **Effects**, **Modulation** and **Master FX**.
+Turn on **All decks** to show the current tab for all four decks at once;
+**Theme → Deck layout** chooses how they are arranged.
 
 FFmpeg and its development libraries must be installed. HAP uses the direct
 GPU-compressed path; other supported movies and stills use FFmpeg.
@@ -181,9 +192,9 @@ the rest continue importing.
 Scene buttons and number keys `1`–`8` launch the same slot across all four
 decks. Choose Immediate, Next beat or Next bar before triggering.
 
-A filled circle means the bounded first-frame launch preview is ready. An open
-circle means metadata is ready but the preview worker is still decoding. The
-header shows the total ready count out of 32. On a ready launch, this preview
+A green dot marks the clip playing on its deck. Hover a slot to see whether its
+first-frame launch preview is ready; **Setup → Diagnostics** shows the total
+out of 32. On a ready launch, this preview
 appears immediately and is replaced by the full-resolution decoder output.
 
 Each active deck exposes level, A/B bus assignment, play/pause, restart,
@@ -460,14 +471,37 @@ The matrix has eight routes per deck:
 - Negative amounts invert the modulation.
 - Multiple routes can share a source or destination and are summed safely.
 
+## Clip envelopes
+
+An envelope is a curve over a clip's own length that moves a control while the
+clip plays: fade a deck in over the first half, or gate the crossfader in eight
+steps. It follows trims, speed and loops, because its start and end are the
+clip's In and Out points.
+
+1. Select a clip and open **Clip & source**.
+2. In **Clip envelopes**, choose a control under **Add envelope**. A clip can
+   drive its own deck, the crossfader and master opacity, up to eight controls.
+3. Click the curve to add a point, drag to move it, right-click to remove it.
+   With a point selected, set its exact value and how it reaches the next point:
+   Linear, Smooth, Step or Exponential. **Shape** fills in ramps and gates.
+
+- Envelopes act only while their clip plays. Pause or freeze the deck to take
+  the control back; it keeps its last value when the clip ends.
+- An audio mapping on the same control wins over the envelope.
+- A clip dragged to another deck takes its envelopes along and drives the new
+  deck. Loading different media in the slot, or deleting the clip, removes them.
+- A clip without a known length holds the curve's first value.
+- Envelopes are saved in the project and locked in Show Mode, where they keep
+  playing.
+
 ## Audio-reactive modulation
 
-In **Audio**, expand **AUDIO SPECTRUM**. Choose an input (the
+In the **Audio** workspace, choose an input (the
 built-in microphone or any audio interface) and click **Connect**. On macOS,
 grant microphone/audio-input permission if prompted. For a multi-channel
 interface, pick one channel or **All channels (mono mix)**; changing the
-channel while connected reconnects immediately. The strip's header shows a live
-mini-spectrum even when collapsed.
+channel while connected reconnects immediately. The top bar
+shows small level meters while an input is connected.
 
 ### Waveform and spectrum view
 
@@ -569,12 +603,12 @@ crossfader never fades it out; its own level, blend mode, solo and bypass still
 apply. **Reset** restores A–D stacking and unpins. Both settings are saved with
 the project.
 
-A compact copy of the row (deck chips, PIN and Reset) sits in the master
-toolbar next to BLACKOUT and Freeze master. Every layer control is MIDI
-learnable: arm **MIDI Map** and click a deck chip (to top), ◀ / ▶ (down / up),
-PIN or Reset. Pads learn as momentary for the reorder triggers and as toggles
-for PIN. The toolbar's BLACKOUT, Freeze master and channel mute buttons, and the
-deck strip's Bypass, are learnable too.
+The **Layers** card in the Program panel lists the decks from top to bottom.
+Every layer control is MIDI
+learnable: arm **MIDI Map** and click a deck letter (to top), ↓ / ↑,
+**Pin** or **Reset order**. Pads learn as momentary for the reorder triggers and as toggles
+for Pin. The top bar's BLACKOUT and Freeze and the clip grid's mute buttons are
+learnable too.
 
 ### Mapping any button
 
@@ -586,10 +620,12 @@ mouse click would: it toggles a checkbox, picks a choice (Bus A/B, Loop or Play
 once, blend mode, quantize, resolution, …) or runs an action (Eject, presets,
 New seed, Reset chain, Save, Scan journals, …).
 
-- A mapped press only acts on a button that is on screen. Buttons in a
-  collapsed section, a closed window or hidden by Show Mode ignore the press;
-  the press is not saved for later. Effect presets and blend modes are the
-  exception: they still respond while their menu is closed.
+- A mapped press reaches the clip grid, every inspector tab of every deck and
+  the Program panel whichever workspace, tab or deck you are looking at.
+  Buttons in the Edit, Audio and Setup workspaces, a collapsed section or a
+  closed window act only while they are on screen, and Show Mode still locks
+  what it hides. A press that finds no button is not saved for later. Effect
+  presets and blend modes respond while their menu is closed.
 - Disabled buttons ignore presses, as they ignore clicks.
 - Buttons that open windows (**Generator controls…**, **MIDI**, **Appearance**,
   **Open output**) keep working while MIDI Map is armed, so you can open any
@@ -627,7 +663,7 @@ VIRTUAL renders the mixer once into an offscreen program texture. The operator
 window previews that texture beneath the controls, while the separate
 **VIRTUAL · PROGRAM** window presents it without UI.
 
-Use the top toolbar to:
+In **Setup → Output**:
 
 - Show or hide **Program output**
 - Toggle borderless **Fullscreen**
@@ -745,8 +781,9 @@ from a previous project do not remain live after another rig is opened.
 
 ## Projects and recovery
 
-The project toolbar can open and save `.virtual` files by path or through the
-native **Open…** and **Save As…** dialogs. Opening another show is blocked in
+The **File** menu opens and saves `.virtual` files, and **Open recent** lists the
+last ten shows opened or saved on this machine. **Setup → Project** does the same
+by typed path. Opening another show is blocked in
 Show Mode. Clips inside the project's folder are stored relative to it, so
 copy the whole show folder to move a show between drives or machines. Version-six projects store all 32
 clip paths, per-slot trim/launch/beat settings, deck state, camera reconnect

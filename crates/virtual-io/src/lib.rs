@@ -20,7 +20,8 @@ pub use midi_out::{
 };
 pub use project::{
     AudioAnalysisProject, AudioInputProject, AudioMapModeProject, AudioMappingProject,
-    BlendModeProject, CameraProject, ClipLaunchModeProject, ClipPlaybackProject,
+    AutomationCurveProject, AutomationKeyframeProject, AutomationLaneProject, BlendModeProject,
+    CameraProject, ClipAutomationProject, ClipLaunchModeProject, ClipPlaybackProject,
     ClockSourceProject, ControlTargetProject, CrossfadeBusProject,
     DeckPackageModulationRouteProject, DeckPackageProject, DeckProject, EffectGroupProject,
     EffectParameterValueProject, EffectProject, EffectSlotProject, EffectTargetProject,

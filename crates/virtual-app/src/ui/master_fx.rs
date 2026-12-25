@@ -1,9 +1,176 @@
-//! Custom master effect controls and master modulation routing.
+//! Master effect slots, custom package controls and master modulation routing.
 
-use super::deck::{LfoFields, algorithm_tiles, draw_lfo_shape, mod_source_combo, modulation_meter};
+use super::deck::{
+    LfoFields, algorithm_tiles, draw_lfo_shape, mod_source_combo, modulation_meter,
+    package_parameter, package_parameters,
+};
 use super::*;
 
-pub(super) fn draw_custom_effect(
+pub(super) fn draw_master_effects(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    palette: ThemePalette,
+    actions: &mut Vec<UiAction>,
+) {
+    let show_mode = state.show_mode;
+    let effect_packages = &state.effect_packages;
+    let master_effects = &mut state.master_effects;
+    let slot_count = master_effects.slots.len();
+    let mut reorder = None;
+    for index in 0..slot_count {
+        let slot = &mut master_effects.slots[index];
+        widgets::card(ui, &format!("Master slot {}", index + 1), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if show_mode {
+                    let name = if slot.kind == MasterEffectKind::Custom {
+                        effect_packages
+                            .iter()
+                            .find(|package| package.id == slot.package_id)
+                            .map_or("Missing package", |package| package.name.as_str())
+                    } else {
+                        slot.kind.label()
+                    };
+                    ui.label(widgets::strong(ui, name));
+                } else {
+                    egui::ComboBox::from_id_salt(format!("master-fx-kind-{index}"))
+                        .selected_text(slot.kind.label())
+                        .show_ui(ui, |ui| {
+                            for kind in MasterEffectKind::ALL {
+                                ui.selectable_value(&mut slot.kind, kind, kind.label());
+                            }
+                        });
+                }
+                buttons::midi_toggle(
+                    ui,
+                    &format!("master.slot.{index}.bypass"),
+                    &format!("Master slot {} · Bypass", index + 1),
+                    &mut slot.bypassed,
+                    |ui, value| ui.checkbox(value, "Bypass"),
+                );
+                if !show_mode {
+                    for (key, name, label, hint, target) in [
+                        ("up", "Move up", "↑", "Run earlier", index.wrapping_sub(1)),
+                        ("down", "Move down", "↓", "Run later", index + 1),
+                    ] {
+                        if buttons::midi_button(
+                            ui,
+                            &format!("master.slot.{index}.{key}"),
+                            &format!("Master slot {} · {name}", index + 1),
+                            |ui| {
+                                ui.add_enabled(target < slot_count, egui::Button::new(label))
+                                    .on_hover_text(hint)
+                            },
+                        )
+                        .clicked()
+                        {
+                            reorder = Some((index, target));
+                        }
+                    }
+                }
+            });
+            if slot.kind == MasterEffectKind::None {
+                return;
+            }
+            ui.scope(|ui| {
+                ui.set_max_width(420.0);
+                widgets::slider_row(ui, "Wet", egui::Slider::new(&mut slot.mix, 0.0..=1.0));
+                if show_mode {
+                    return;
+                }
+                if slot.kind == MasterEffectKind::Blur {
+                    widgets::slider_row(
+                        ui,
+                        "Radius",
+                        egui::Slider::new(&mut slot.amount, 0.0..=32.0).suffix(" px"),
+                    );
+                } else if slot.kind == MasterEffectKind::Feedback {
+                    widgets::slider_row(
+                        ui,
+                        "Persistence",
+                        egui::Slider::new(&mut slot.feedback, 0.0..=0.99),
+                    );
+                }
+            });
+            if slot.kind == MasterEffectKind::Custom && !show_mode {
+                draw_custom_effect(ui, index, slot, effect_packages, palette, actions);
+            }
+        });
+    }
+    if let Some((from, to)) = reorder {
+        master_effects.slots.swap(from, to);
+    }
+    if show_mode {
+        master_effects.sanitize();
+        ui.weak("Effect choice, order and parameters are locked in Show Mode.");
+        return;
+    }
+    if buttons::midi_button(ui, "master.reset_effects", "Master · Reset effects", |ui| {
+        ui.button("Reset master effects")
+    })
+    .clicked()
+    {
+        *master_effects = MasterEffectChain::default();
+    }
+    master_effects.sanitize();
+    draw_master_modulation(
+        ui,
+        &mut state.master_modulation,
+        master_effects,
+        effect_packages,
+        palette,
+        state.master_mod_sources,
+    );
+    egui::CollapsingHeader::new("Effect package development")
+        .id_salt("effect-package-development")
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Manifest");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.effect_manifest_path)
+                        .desired_width(320.0),
+                );
+                for (key, name, label, hint, action) in [
+                    (
+                        "master.refresh_registry",
+                        "Master · Refresh effect registry",
+                        "Refresh registry",
+                        "Scan the effect folders for new packages",
+                        UiAction::RefreshEffectRegistry,
+                    ),
+                    (
+                        "master.watch_manifest",
+                        "Master · Watch effect package",
+                        "Watch",
+                        "Reload this package whenever its files change",
+                        UiAction::WatchEffectManifest,
+                    ),
+                    (
+                        "master.reload_manifest",
+                        "Master · Reload effect package",
+                        "Reload now",
+                        "Compile this package again now",
+                        UiAction::ReloadEffectManifest,
+                    ),
+                ] {
+                    if buttons::midi_button(ui, key, name, |ui| {
+                        ui.button(label).on_hover_text(hint)
+                    })
+                    .clicked()
+                    {
+                        actions.push(action);
+                    }
+                }
+            });
+            ui.weak(&state.effect_registry_status);
+            if state.effect_reload_status.contains("rejected") {
+                ui.colored_label(palette.warning, &state.effect_reload_status);
+            } else {
+                ui.weak(&state.effect_reload_status);
+            }
+        });
+}
+
+fn draw_custom_effect(
     ui: &mut egui::Ui,
     slot_index: usize,
     slot: &mut MasterEffectSlot,
@@ -11,19 +178,6 @@ pub(super) fn draw_custom_effect(
     palette: ThemePalette,
     actions: &mut Vec<UiAction>,
 ) {
-    let selected = packages
-        .iter()
-        .find(|package| package.id == slot.package_id)
-        .map_or("Missing package", |package| package.name.as_str());
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new("◆ ALGORITHMIC FX")
-                .size(18.0)
-                .strong()
-                .color(palette.accent),
-        );
-        ui.label(egui::RichText::new(selected).size(16.0).strong());
-    });
     if algorithm_tiles(
         ui,
         &format!("master.slot.{slot_index}.algorithm"),
@@ -52,7 +206,7 @@ pub(super) fn draw_custom_effect(
         .find(|package| package.id == slot.package_id)
     else {
         ui.colored_label(
-            ui.visuals().warn_fg_color,
+            palette.warning,
             format!(
                 "Package {:?} is unavailable; this slot passes through.",
                 slot.package_id
@@ -60,26 +214,24 @@ pub(super) fn draw_custom_effect(
         );
         return;
     };
-    if package.pass_count == 1 {
-        ui.weak("1 bounded render pass");
-    } else {
-        ui.weak(format!("{} bounded render passes", package.pass_count));
-    }
+    let mut cost = format!("{} render pass(es)", package.pass_count);
     if package.history == EffectHistoryResource::PreviousSlotOutput {
-        ui.weak("Persistent previous-slot-output history");
+        cost.push_str(" · keeps the previous frame");
     }
-    if !package.description.is_empty() {
-        ui.label(&package.description);
+    if package.description.is_empty() {
+        ui.weak(cost);
+    } else {
+        ui.weak(&package.description).on_hover_text(cost);
     }
     if !package.presets.is_empty() {
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Looks");
+            ui.weak("Looks");
             for preset in &package.presets {
                 let response = buttons::midi_button(
                     ui,
                     &format!("master.slot.{slot_index}.look.{}", preset.label),
                     &format!("Master slot {} · Look {}", slot_index + 1, preset.label),
-                    |ui| ui.small_button(&preset.label),
+                    |ui| ui.button(&preset.label),
                 );
                 if response.clicked() {
                     for (parameter_id, preset_value) in &preset.values {
@@ -100,7 +252,7 @@ pub(super) fn draw_custom_effect(
                 ui,
                 &format!("master.slot.{slot_index}.reset_controls"),
                 &format!("Master slot {} · Reset controls", slot_index + 1),
-                |ui| ui.small_button("Reset controls"),
+                |ui| ui.button("Reset controls"),
             )
             .clicked()
             {
@@ -116,98 +268,33 @@ pub(super) fn draw_custom_effect(
             }
         });
     }
-    let mut previous_group = None::<&str>;
-    for parameter in &package.parameters {
-        let group = parameter.group.trim();
-        if !group.is_empty() && previous_group != Some(group) {
-            ui.add_space(3.0);
-            ui.strong(group);
-            previous_group = Some(group);
-        }
-        let value_index = slot
+    let package_id = slot.package_id.clone();
+    package_parameters(ui, package, |ui, parameter| {
+        let index = slot
             .parameters
             .iter()
-            .position(|value| value.id == parameter.id);
-        let index = value_index.unwrap_or_else(|| {
-            slot.parameters.push(EffectParameterValue {
-                id: parameter.id.clone(),
-                value: parameter.default,
+            .position(|value| value.id == parameter.id)
+            .unwrap_or_else(|| {
+                slot.parameters.push(EffectParameterValue {
+                    id: parameter.id.clone(),
+                    value: parameter.default,
+                });
+                slot.parameters.len() - 1
             });
-            slot.parameters.len() - 1
-        });
-        ui.horizontal(|ui| {
-            match parameter.control {
-                EffectParameterControl::Slider => {
-                    ui.add(
-                        egui::Slider::new(
-                            &mut slot.parameters[index].value,
-                            parameter.minimum..=parameter.maximum,
-                        )
-                        .text(&parameter.label),
-                    );
-                }
-                EffectParameterControl::Toggle => {
-                    let mut enabled = slot.parameters[index].value >= 0.5;
-                    let target = ControlTarget::MasterEffectParameter {
-                        slot: slot_index as u8,
-                        parameter_key: effect_parameter_key(&slot.package_id, &parameter.id),
-                    };
-                    let mut toggled = false;
-                    if let Some(map) = buttons::current_map() {
-                        toggled = mappable(ui, &map, target, actions, |ui| {
-                            ui.checkbox(&mut enabled, &parameter.label)
-                        })
-                        .changed();
-                    } else if ui.checkbox(&mut enabled, &parameter.label).changed() {
-                        toggled = true;
-                    }
-                    if toggled {
-                        slot.parameters[index].value = if enabled { 1.0 } else { 0.0 };
-                    }
-                }
-                EffectParameterControl::Choice => {
-                    let selected = parameter
-                        .options
-                        .iter()
-                        .min_by(|left, right| {
-                            (left.value - slot.parameters[index].value)
-                                .abs()
-                                .total_cmp(&(right.value - slot.parameters[index].value).abs())
-                        })
-                        .map_or("Choose", |option| option.label.as_str());
-                    ui.label(&parameter.label);
-                    egui::ComboBox::from_id_salt((
-                        "master-custom-choice",
-                        slot_index,
-                        parameter.id.as_str(),
-                    ))
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for option in &parameter.options {
-                            ui.selectable_value(
-                                &mut slot.parameters[index].value,
-                                option.value,
-                                &option.label,
-                            );
-                        }
-                    });
-                }
-            }
-            let target = ControlTarget::MasterEffectParameter {
+        package_parameter(
+            ui,
+            parameter,
+            &mut slot.parameters[index].value,
+            ControlTarget::MasterEffectParameter {
                 slot: slot_index as u8,
-                parameter_key: effect_parameter_key(&slot.package_id, &parameter.id),
-            };
-            if ui.small_button("MIDI learn").clicked() {
-                actions.push(UiAction::MidiLearn(target));
-            }
-            if ui.small_button("Clear").clicked() {
-                actions.push(UiAction::MidiClearTarget(target));
-            }
-        });
-    }
+                parameter_key: effect_parameter_key(&package_id, &parameter.id),
+            },
+            actions,
+        );
+    });
 }
 
-pub(super) fn draw_master_modulation(
+fn draw_master_modulation(
     ui: &mut egui::Ui,
     modulation: &mut MasterModulation,
     effects: &MasterEffectChain,
@@ -227,8 +314,9 @@ pub(super) fn draw_master_modulation(
     .id_salt("master-modulation-matrix")
     .default_open(false)
     .show(ui, |ui| {
-        for (index, lfo) in modulation.lfos.iter_mut().enumerate() {
-            ui.group(|ui| {
+        widgets::columns(ui, modulation.lfos.len(), 330.0, |ui, index| {
+            let lfo = &mut modulation.lfos[index];
+            widgets::card(ui, "", |ui| {
                 ui.horizontal(|ui| {
                     buttons::midi_toggle(
                         ui,
@@ -272,7 +360,7 @@ pub(super) fn draw_master_modulation(
                     },
                 );
             });
-        }
+        });
 
         ui.horizontal(|ui| {
             ui.strong("Routes");

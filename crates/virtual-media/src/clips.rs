@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use virtual_core::{Quantization, TempoClock};
+use virtual_core::{ClipAutomation, Quantization, TempoClock};
 
 use crate::{DeckId, MovieMetadata, ProbeError, probe_movie};
 
@@ -98,6 +98,7 @@ pub struct ClipSlot {
     pub pending_path: Option<PathBuf>,
     pub error: Option<String>,
     pub playback: ClipPlayback,
+    automation: ClipAutomation,
     resume_position: f64,
 }
 
@@ -160,6 +161,7 @@ impl ClipBank {
             .and_then(|row| row.get_mut(address.slot))
         {
             slot.playback = ClipPlayback::default();
+            slot.automation = ClipAutomation::default();
             slot.resume_position = 0.0;
         }
         if !self.restore(address, movie) {
@@ -229,6 +231,22 @@ impl ClipBank {
         true
     }
 
+    pub fn automation(&self, address: ClipAddress) -> Option<&ClipAutomation> {
+        self.slot(address).map(|slot| &slot.automation)
+    }
+
+    pub fn set_automation(&mut self, address: ClipAddress, automation: ClipAutomation) -> bool {
+        let Some(slot) = self
+            .slots
+            .get_mut(address.deck.index())
+            .and_then(|row| row.get_mut(address.slot))
+        else {
+            return false;
+        };
+        slot.automation = automation.sanitized();
+        true
+    }
+
     pub fn remember_position(&mut self, deck: DeckId, position: f64) {
         let Some(slot_index) = self.active[deck.index()] else {
             return;
@@ -272,6 +290,7 @@ impl ClipBank {
         slot.pending_path = Some(path);
         slot.error = None;
         slot.playback = ClipPlayback::default();
+        slot.automation = ClipAutomation::default();
         slot.resume_position = 0.0;
         true
     }
@@ -365,6 +384,11 @@ impl ClipBank {
                 (&mut second[0], &mut first[low])
             };
             std::mem::swap(&mut from_row[from.slot], &mut to_row[to.slot]);
+            // Envelopes follow the clip: what drove its old deck drives its
+            // new one.
+            let (a, b) = (from.deck.index() as u8, to.deck.index() as u8);
+            to_row[to.slot].automation.retarget_deck(a, b);
+            from_row[from.slot].automation.retarget_deck(b, a);
             if self.active[from.deck.index()] == Some(from.slot) {
                 self.active[from.deck.index()] = None;
             }
@@ -386,6 +410,7 @@ impl ClipBank {
         slot.movie = None;
         slot.pending_path = None;
         slot.error = None;
+        slot.automation = ClipAutomation::default();
         if self.active[address.deck.index()] == Some(address.slot) {
             self.active[address.deck.index()] = None;
         }
@@ -556,6 +581,7 @@ mod tests {
 
     use super::*;
     use crate::{AlphaMode, DecodePath, FrameRate, MediaHealth};
+    use virtual_core::ControlTarget;
 
     fn movie(name: &str) -> MovieMetadata {
         MovieMetadata {
@@ -811,6 +837,44 @@ mod tests {
         assert_ne!(bank.path(address), Some(Path::new("new.mov")));
         assert_eq!(bank.path(address), Some(Path::new("newer.mov")));
         assert_eq!(bank.playback(address), Some(playback));
+    }
+
+    #[test]
+    fn envelopes_follow_a_clip_to_another_deck_and_leave_with_it() {
+        let mut bank = ClipBank::default();
+        let from = ClipAddress {
+            deck: DeckId::ALL[0],
+            slot: 1,
+        };
+        let to = ClipAddress {
+            deck: DeckId::ALL[2],
+            slot: 4,
+        };
+        assert!(bank.begin_restore(from, PathBuf::from("/show/a.mov")));
+        assert!(bank.fail_restore(from, PathBuf::from("/show/a.mov"), "missing".to_owned()));
+        let mut automation = ClipAutomation::default();
+        automation.lane_for(ControlTarget::DeckLevel(0), 0.5);
+        automation.lane_for(ControlTarget::Crossfader, 0.5);
+        // A trigger can never become a lane, however it got here.
+        automation.lane_for(ControlTarget::DeckRestart(0), 1.0);
+        assert!(bank.set_automation(from, automation));
+        assert_eq!(bank.automation(from).unwrap().lanes.len(), 2);
+
+        assert!(bank.move_clip(from, to));
+        assert!(bank.automation(from).unwrap().is_empty());
+        let moved: Vec<_> = bank
+            .automation(to)
+            .unwrap()
+            .lanes
+            .iter()
+            .map(|lane| lane.target)
+            .collect();
+        assert_eq!(
+            moved,
+            [ControlTarget::DeckLevel(2), ControlTarget::Crossfader]
+        );
+        assert!(bank.clear(to));
+        assert!(bank.automation(to).unwrap().is_empty());
     }
 
     #[test]

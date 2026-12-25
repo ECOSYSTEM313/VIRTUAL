@@ -97,6 +97,7 @@ impl State {
                 ui::UiAction::SaveProjectAs => self.save_project_as_dialog(),
                 ui::UiAction::OpenProject => self.open_project_from_ui(),
                 ui::UiAction::BrowseOpenProject => self.open_project_dialog(),
+                ui::UiAction::OpenRecentProject(path) => self.open_recent_project(path),
                 ui::UiAction::TapTempo => {
                     let elapsed = now
                         .saturating_duration_since(self.performance_started)
@@ -323,6 +324,7 @@ mod tests {
             ui::UiAction::MidiLearn(ControlTarget::Crossfader),
             ui::UiAction::MidiClearTarget(ControlTarget::Crossfader),
             ui::UiAction::OpenProject,
+            ui::UiAction::OpenRecentProject("show.virtual".into()),
             ui::UiAction::RecoverProject,
             ui::UiAction::SetCompositionExtent([1920, 1080]),
             ui::UiAction::SetOutputEnabled(false),

@@ -37,7 +37,7 @@ impl TimelineTool {
     const ALL: [(Self, &'static str, &'static str); 7] = [
         (
             Self::Selection,
-            "Selection (V)",
+            "Select (V)",
             "Drag a clip to move it. Drag an edge to trim, leaving or filling a gap.",
         ),
         (
@@ -67,7 +67,7 @@ impl TimelineTool {
         ),
         (
             Self::TrackSelect,
-            "Track select (A)",
+            "Track (A)",
             "Click a clip to select it and everything after it on its track; drag to move them all. Shift selects forward on every track.",
         ),
     ];
@@ -830,11 +830,10 @@ impl SessionEditor {
                     ..Default::default()
                 });
             }
-            Command::DeleteMarker(index) => {
-                if index < next.markers.len() {
-                    next.markers.remove(index);
-                }
+            Command::DeleteMarker(index) if index < next.markers.len() => {
+                next.markers.remove(index);
             }
+            Command::DeleteMarker(_) => {}
             Command::CloseGap { track, frame } => {
                 done(
                     next.close_gap(track, frame),
@@ -1152,27 +1151,31 @@ fn ruler_step(zoom: f32) -> u64 {
 }
 
 /// The project's sequences: pick the one open in the timeline, or manage them.
+/// Which sequence is open, and the menu that manages them.
 fn draw_sequences(ui: &mut egui::Ui, state: &mut UiState) {
     let names = state.sequence_names();
     let can_edit = state.session_editor.can_edit();
     let mut open = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.strong("SEQUENCE");
-        ui.add_enabled_ui(can_edit, |ui| {
-            egui::ComboBox::from_id_salt("sequence-picker")
-                .selected_text(names[state.active_sequence].clone())
-                .show_ui(ui, |ui| {
-                    for (position, name) in names.iter().enumerate() {
-                        if ui
-                            .selectable_label(position == state.active_sequence, name)
-                            .clicked()
-                        {
-                            open = Some(position);
-                        }
+    ui.add_enabled_ui(can_edit, |ui| {
+        egui::ComboBox::from_id_salt("sequence-picker")
+            .selected_text(names[state.active_sequence].clone())
+            .show_ui(ui, |ui| {
+                for (position, name) in names.iter().enumerate() {
+                    if ui
+                        .selectable_label(position == state.active_sequence, name)
+                        .clicked()
+                    {
+                        open = Some(position);
                     }
-                })
-                .response
-                .on_disabled_hover_text(NOT_EDITABLE);
+                }
+            })
+            .response
+            .on_disabled_hover_text(NOT_EDITABLE);
+        ui.menu_button("Sequence", |ui| {
+            ui.set_min_width(180.0);
+            ui.weak("Name");
+            ui.add(egui::TextEdit::singleline(&mut state.sequence.name).char_limit(128));
+            ui.separator();
             let room = names.len() < virtual_io::MAX_SEQUENCES;
             if ui
                 .add_enabled(room, egui::Button::new("New"))
@@ -1180,6 +1183,7 @@ fn draw_sequences(ui: &mut egui::Ui, state: &mut UiState) {
                 .clicked()
             {
                 state.new_sequence(None);
+                ui.close();
             }
             if ui
                 .add_enabled(room, egui::Button::new("Duplicate"))
@@ -1189,6 +1193,7 @@ fn draw_sequences(ui: &mut egui::Ui, state: &mut UiState) {
                 let mut copy = state.sequence.clone();
                 copy.name = format!("{} copy", copy.name).chars().take(128).collect();
                 state.new_sequence(Some(copy));
+                ui.close();
             }
             if ui
                 .add_enabled(names.len() > 1, egui::Button::new("Delete"))
@@ -1196,37 +1201,78 @@ fn draw_sequences(ui: &mut egui::Ui, state: &mut UiState) {
                 .clicked()
             {
                 state.delete_sequence();
+                ui.close();
             }
         });
-        ui.weak(format!("{} of {}", state.active_sequence + 1, names.len()));
     });
     if let Some(position) = open {
         state.open_sequence(position);
     }
 }
 
-pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
-    draw_sequences(ui, state);
-    let palette = state.theme.palette();
-    let pool = &state.media_pool;
-    let seq = &mut state.sequence;
-    let ed = &mut state.session_editor;
-    let monitor = &mut state.audio_monitor;
-    let state_movie_preset = &mut state.movie_preset;
-    let movie_progress = state.movie_progress;
-    ed.stills = pool.stills();
-    let fps = seq.fps;
-    let seq_rate = seq.rate();
-    let mut commands: Vec<Command> = Vec::new();
+/// The Edit workspace: media bin, monitors and timeline.
+pub(super) fn draw_workspace(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    clips: &ClipBank,
+    actions: &mut Vec<UiAction>,
+) {
+    let plain = egui::Frame::new();
+    egui::Panel::left("edit-bin")
+        .default_size(250.0)
+        .size_range(190.0..=460.0)
+        .frame(plain.inner_margin(egui::Margin {
+            right: 10,
+            ..Default::default()
+        }))
+        .show(ui, |ui| {
+            // Panels start with a horizontal parent; the bin is a column.
+            egui::ScrollArea::vertical()
+                .id_salt("edit-bin-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| draw_bin(ui, state, clips, actions));
+        });
+    let monitors = (ui.available_height() * 0.46).clamp(220.0, 520.0);
+    egui::Panel::top("edit-monitors")
+        .resizable(true)
+        .default_size(monitors)
+        .size_range(180.0..=(ui.available_height() - 200.0).max(200.0))
+        .frame(plain.inner_margin(egui::Margin {
+            left: 10,
+            bottom: 8,
+            ..Default::default()
+        }))
+        .show(ui, |ui| super::monitors::draw_session(ui, state));
+    egui::CentralPanel::default()
+        .frame(plain.inner_margin(egui::Margin {
+            left: 10,
+            top: 8,
+            ..Default::default()
+        }))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("edit-timeline-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    draw(ui, state, actions);
+                    draw_chroma_key(ui, state);
+                    draw_stop_motion(ui, state);
+                });
+        });
+}
 
+pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    let palette = state.theme.palette();
+    let mut commands: Vec<Command> = Vec::new();
     ui.horizontal_wrapped(|ui| {
-        ui.strong("TIMELINE");
-        ui.add(
-            egui::TextEdit::singleline(&mut seq.name)
-                .char_limit(128)
-                .desired_width(140.0),
-        );
-        ui.monospace(seq_rate.timecode(ed.frame));
+        draw_sequences(ui, state);
+        let seq = &mut state.sequence;
+        let ed = &mut state.session_editor;
+        let monitor = &mut state.audio_monitor;
+        let movie_preset = &mut state.movie_preset;
+        let fps = seq.fps;
+        let seq_rate = seq.rate();
+        ui.separator();
         if ui
             .button("|◀")
             .on_hover_text("Go to start (Home)")
@@ -1235,7 +1281,7 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
             ed.go(0, fps);
         }
         if ui
-            .button("◀ Edit")
+            .button("|◀◀")
             .on_hover_text("Previous edit point (Up)")
             .clicked()
             && let Some(frame) = seq.edit_point(ed.frame, false)
@@ -1264,7 +1310,7 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
             ed.shuttle(1.0, seq);
         }
         if ui
-            .button("Edit ▶")
+            .button("▶▶|")
             .on_hover_text("Next edit point (Down)")
             .clicked()
             && let Some(frame) = seq.edit_point(ed.frame, true)
@@ -1277,59 +1323,16 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
         if ed.playing && ed.shuttle != 1.0 {
             ui.colored_label(palette.accent, format!("{:+.0}×", ed.shuttle));
         }
+        ui.monospace(seq_rate.timecode(ed.frame))
+            .on_hover_text(format!("Playhead · {} long", seq_rate.timecode(seq.duration())));
         ui.separator();
-        if ui.checkbox(&mut ed.armed, "Drive live Program").changed() {
+        if ui
+            .checkbox(&mut ed.armed, "Drive live Program")
+            .on_hover_text("The timeline takes over the decks and the output")
+            .changed()
+        {
             ed.seek_requested = true;
         }
-        if ui.button("Save project").clicked() {
-            actions.push(UiAction::SaveProject);
-        }
-        if ui.button("Export timeline…").clicked() {
-            actions.push(UiAction::ExportSequence);
-        }
-        if ui
-            .button("Export audio…")
-            .on_hover_text("Mix this sequence's audio clips, with gains and fades, to a 48 kHz stereo WAV")
-            .clicked()
-        {
-            actions.push(UiAction::ExportSequenceAudio);
-        }
-        egui::ComboBox::from_id_salt("movie-preset")
-            .selected_text(state_movie_preset.label())
-            .show_ui(ui, |ui| {
-                for preset in virtual_media::MoviePreset::ALL {
-                    ui.add_enabled_ui(preset.available().is_ok(), |ui| {
-                        ui.selectable_value(state_movie_preset, preset, preset.label())
-                            .on_disabled_hover_text("This machine's FFmpeg has no encoder for this");
-                    });
-                }
-            });
-        match movie_progress {
-            Some((done, total)) => {
-                ui.add(
-                    egui::ProgressBar::new(done as f32 / total.max(1) as f32)
-                        .desired_width(120.0)
-                        .text(format!("{done} / {total}")),
-                );
-                if ui
-                    .button("Cancel export")
-                    .on_hover_text("Stop the movie export and remove the partial file")
-                    .clicked()
-                {
-                    actions.push(UiAction::CancelMovieExport);
-                }
-            }
-            None => {
-                if ui
-                    .button("Export movie…")
-                    .on_hover_text("Render the sequence (the In/Out range when marked) with its audio to a movie, at the composition size. Rendered offline on its own GPU device: the live show keeps running. Uses the mixer's current look; master effects, modulation and output mapping are not applied.")
-                    .clicked()
-                {
-                    actions.push(UiAction::ExportMovie);
-                }
-            }
-        }
-        ui.separator();
         ui.toggle_value(&mut monitor.enabled, "Audio")
             .on_hover_text("Play timeline audio on the default output device. Off by default. Audio plays forward at normal speed only; while it plays, the device is the timeline's clock.");
         if monitor.enabled {
@@ -1359,39 +1362,101 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
         if !monitor.status.is_empty() {
             ui.colored_label(palette.warning, &monitor.status);
         }
-    });
-
-    ui.horizontal_wrapped(|ui| {
-        for (tool, label, hint) in TimelineTool::ALL {
-            ui.selectable_value(&mut ed.tool, tool, label)
-                .on_hover_text(hint);
-        }
         ui.separator();
-        ui.checkbox(&mut ed.snap, "Snap (S)")
-            .on_hover_text("Dragged clips and edges snap to edit points, markers, marks and the playhead");
-        ui.checkbox(&mut ed.sync, "Ripple all tracks").on_hover_text(
-            "Ripple edits, insert and ripple delete shift every unlocked track together. Off: only the edited track moves.",
-        );
-        ui.checkbox(&mut ed.linked, "Linked selection").on_hover_text(
-            "Selecting or editing a clip carries the clips linked to it, such as its audio. Hold Alt while clicking or dragging to act on one clip only.",
-        );
-        ui.add_enabled_ui(ed.can_edit(), |ui| {
+        if let Some((done, total)) = state.movie_progress {
+            ui.add(
+                egui::ProgressBar::new(done as f32 / total.max(1) as f32)
+                    .desired_width(120.0)
+                    .text(format!("{done} / {total}")),
+            );
             if ui
-                .add_enabled(seq.tracks.len() < MAX_VIDEO_TRACKS, egui::Button::new("+ Video track"))
-                .on_hover_text("Add a video track on top. Route it to a deck in its header to see it in Program.")
+                .button("Cancel export")
+                .on_hover_text("Stop the movie export and remove the partial file")
                 .clicked()
             {
-                commands.push(Command::AddTrack { audio: false });
+                actions.push(UiAction::CancelMovieExport);
+            }
+        }
+        ui.menu_button("Export", |ui| {
+            if ui
+                .add_enabled(state.movie_progress.is_none(), egui::Button::new("Movie…"))
+                .on_hover_text("Render the sequence (the In/Out range when marked) with its audio to a movie, at the composition size. Rendered offline on its own GPU device: the live show keeps running. Uses the mixer's current look; master effects, modulation and output mapping are not applied.")
+                .clicked()
+            {
+                actions.push(UiAction::ExportMovie);
+                ui.close();
+            }
+            egui::ComboBox::from_id_salt("movie-preset")
+                .selected_text(movie_preset.label())
+                .show_ui(ui, |ui| {
+                    for preset in virtual_media::MoviePreset::ALL {
+                        ui.add_enabled_ui(preset.available().is_ok(), |ui| {
+                            ui.selectable_value(movie_preset, preset, preset.label())
+                                .on_disabled_hover_text("This machine's FFmpeg has no encoder for this");
+                        });
+                    }
+                });
+            ui.separator();
+            if ui
+                .button("Audio mix (WAV)…")
+                .on_hover_text("Mix this sequence's audio clips, with gains and fades, to a 48 kHz stereo WAV")
+                .clicked()
+            {
+                actions.push(UiAction::ExportSequenceAudio);
+                ui.close();
             }
             if ui
-                .add_enabled(seq.audio_tracks.len() < MAX_AUDIO_TRACKS, egui::Button::new("+ Audio track"))
-                .on_hover_text("Add an audio track. Right-click an empty track's lane to remove it.")
+                .button("Timeline…")
+                .on_hover_text("Save the edit as OpenTimelineIO for another editing application")
                 .clicked()
             {
-                commands.push(Command::AddTrack { audio: true });
+                actions.push(UiAction::ExportSequence);
+                ui.close();
             }
         });
+    });
+
+    let pool = &state.media_pool;
+    let seq = &mut state.sequence;
+    let ed = &mut state.session_editor;
+    ed.stills = pool.stills();
+    let fps = seq.fps;
+    let seq_rate = seq.rate();
+    ui.horizontal_wrapped(|ui| {
+        for (tool, label, hint) in TimelineTool::ALL {
+            // The label carries its key: "Razor (C)".
+            let (name, key) = label.split_once(" (").unwrap_or((label, ""));
+            ui.selectable_value(&mut ed.tool, tool, name)
+                .on_hover_text(format!("{} · {hint}", key.trim_end_matches(')')));
+        }
         ui.separator();
+        ui.toggle_value(&mut ed.snap, "Snap")
+            .on_hover_text("S · Dragged clips and edges snap to edit points, markers, marks and the playhead");
+        ui.toggle_value(&mut ed.sync, "Ripple all").on_hover_text(
+            "Ripple edits, insert and ripple delete shift every unlocked track together. Off: only the edited track moves.",
+        );
+        ui.toggle_value(&mut ed.linked, "Linked").on_hover_text(
+            "Selecting or editing a clip carries the clips linked to it, such as its audio. Hold Alt while clicking or dragging to act on one clip only.",
+        );
+        ui.separator();
+        ui.add_enabled_ui(ed.can_edit(), |ui| {
+            ui.menu_button("Add track", |ui| {
+                if ui
+                    .add_enabled(seq.tracks.len() < MAX_VIDEO_TRACKS, egui::Button::new("Video track"))
+                    .on_hover_text("Add a video track on top. Route it to a deck in its header to see it in Program.")
+                    .clicked()
+                {
+                    commands.push(Command::AddTrack { audio: false });
+                }
+                if ui
+                    .add_enabled(seq.audio_tracks.len() < MAX_AUDIO_TRACKS, egui::Button::new("Audio track"))
+                    .on_hover_text("Add an audio track. Right-click an empty track's lane to remove it.")
+                    .clicked()
+                {
+                    commands.push(Command::AddTrack { audio: true });
+                }
+            });
+        });
         // Changing rate reinterprets frames; avoid silently retiming an existing edit.
         ui.add_enabled_ui(seq.clips.is_empty() && !ed.playing, |ui| {
             egui::ComboBox::from_id_salt("sequence-fps")
@@ -1413,36 +1478,20 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
                 .response
                 .on_disabled_hover_text("The rate is fixed once the sequence has clips, so an edit is never silently retimed");
         });
-        ui.weak(seq_rate.timecode(seq.duration()));
+        ui.spacing_mut().slider_width = 90.0;
+        ui.label("Zoom");
         ui.add(
             egui::Slider::new(&mut ed.zoom, MIN_ZOOM..=MAX_ZOOM)
                 .logarithmic(true)
-                .text("zoom px/s"),
-        );
+                .show_value(false),
+        )
+        .on_hover_text("Pixels per second (+ and −)");
         if ui
             .button("Fit")
             .on_hover_text("Zoom to show the whole sequence (\\)")
             .clicked()
         {
             ed.fit_requested = true;
-        }
-        if ui
-            .add_enabled(
-                !ed.undo.is_empty() && ed.can_edit(),
-                egui::Button::new("Undo"),
-            )
-            .clicked()
-        {
-            commands.push(Command::Undo);
-        }
-        if ui
-            .add_enabled(
-                !ed.redo.is_empty() && ed.can_edit(),
-                egui::Button::new("Redo"),
-            )
-            .clicked()
-        {
-            commands.push(Command::Redo);
         }
     });
 
@@ -1504,46 +1553,66 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiA
             ui.separator();
             button(ui, has_range, "Lift", "Remove the In/Out range from unlocked tracks, leaving a gap (;)", Command::Lift);
             button(ui, has_range, "Extract", "Remove the In/Out range and close the gap on all unlocked tracks (')", Command::Extract);
+            ui.separator();
+            ui.menu_button("Marks", |ui| {
+                if ui.button("Mark In").on_hover_text("Set sequence In at the playhead (I)").clicked() {
+                    commands.push(Command::MarkIn);
+                }
+                if ui
+                    .button("Mark Out")
+                    .on_hover_text("Set sequence Out at the playhead; the range ends before this frame (O)")
+                    .clicked()
+                {
+                    commands.push(Command::MarkOut);
+                }
+                if ui.button("Mark clip").on_hover_text("Mark the selected clips, or the clip under the playhead (X)").clicked() {
+                    commands.push(Command::MarkClip);
+                }
+                if ui
+                    .add_enabled(seq.mark_in.is_some() || seq.mark_out.is_some(), egui::Button::new("Clear marks"))
+                    .on_hover_text("Clear In and Out (Alt+X)")
+                    .clicked()
+                {
+                    commands.push(Command::ClearMarks);
+                }
+                if let Some((start, end)) = seq.marked_range() {
+                    ui.weak(format!(
+                        "In {} · Out {} · {}",
+                        seq_rate.timecode(start),
+                        seq_rate.timecode(end),
+                        seq_rate.timecode(end - start)
+                    ));
+                }
+                ui.separator();
+                ui.weak("Marker");
+                ui.add(egui::TextEdit::singleline(&mut ed.marker_name).char_limit(128).desired_width(110.0));
+                if ui
+                    .add_enabled(seq.markers.len() < MAX_SEQUENCE_MARKERS, egui::Button::new("Add marker"))
+                    .on_hover_text("Add a cue marker at the playhead (M). Shift+M / Cmd/Ctrl+Shift+M jump between markers.")
+                    .clicked()
+                {
+                    commands.push(Command::AddMarker);
+                }
+            });
+            if ui
+                .add_enabled(
+                    !ed.undo.is_empty() && ed.can_edit(),
+                    egui::Button::new("Undo"),
+                )
+                .clicked()
+            {
+                commands.push(Command::Undo);
+            }
+            if ui
+                .add_enabled(
+                    !ed.redo.is_empty() && ed.can_edit(),
+                    egui::Button::new("Redo"),
+                )
+                .clicked()
+            {
+                commands.push(Command::Redo);
+            }
         });
-    });
-    ui.horizontal_wrapped(|ui| {
-        if ui.button("Mark In").on_hover_text("Set sequence In at the playhead (I)").clicked() {
-            commands.push(Command::MarkIn);
-        }
-        if ui
-            .button("Mark Out")
-            .on_hover_text("Set sequence Out at the playhead; the range ends before this frame (O)")
-            .clicked()
-        {
-            commands.push(Command::MarkOut);
-        }
-        if ui.button("Mark clip").on_hover_text("Mark the selected clips, or the clip under the playhead (X)").clicked() {
-            commands.push(Command::MarkClip);
-        }
-        if ui
-            .add_enabled(seq.mark_in.is_some() || seq.mark_out.is_some(), egui::Button::new("Clear marks"))
-            .on_hover_text("Clear In and Out (Alt+X)")
-            .clicked()
-        {
-            commands.push(Command::ClearMarks);
-        }
-        if let Some((start, end)) = seq.marked_range() {
-            ui.weak(format!(
-                "In {} · Out {} · {}",
-                seq_rate.timecode(start),
-                seq_rate.timecode(end),
-                seq_rate.timecode(end - start)
-            ));
-        }
-        ui.separator();
-        ui.add(egui::TextEdit::singleline(&mut ed.marker_name).char_limit(128).desired_width(110.0));
-        if ui
-            .add_enabled(seq.markers.len() < MAX_SEQUENCE_MARKERS, egui::Button::new("Add marker"))
-            .on_hover_text("Add a cue marker at the playhead (M). Shift+M / Cmd/Ctrl+Shift+M jump between markers.")
-            .clicked()
-        {
-            commands.push(Command::AddMarker);
-        }
     });
     for command in commands.drain(..) {
         ed.run(seq, command);
@@ -1802,6 +1871,9 @@ fn draw_tracks(
         painter.rect_filled(head, 0.0, palette.surface);
         // A detached child: placing buttons must not move the row's cursor.
         let mut header = ui.new_child(egui::UiBuilder::new().max_rect(head));
+        // Two rows of buttons share a track's height, whatever the density.
+        header.spacing_mut().button_padding = egui::vec2(4.0, 1.0);
+        header.spacing_mut().interact_size.y = 18.0;
         for (row, track) in rows.iter().copied().enumerate() {
             let top = head.top() + RULER + row as f32 * ROW;
             painter.line_segment(
@@ -3156,7 +3228,7 @@ pub(super) fn draw_bin(
             .filter(|clip| clip.asset == id)
             .count()
     };
-    ui.strong("PROJECT · MEDIA");
+    super::widgets::title(ui, "Media");
     ui.horizontal_wrapped(|ui| {
         if ui
             .button("Import…")
@@ -3236,7 +3308,8 @@ pub(super) fn draw_bin(
     );
     egui::ScrollArea::vertical()
         .id_salt("session-source-bin")
-        .max_height(240.0)
+        // Room below for the selected item's bin, usage and relink rows.
+        .max_height((ui.available_height() - 130.0).max(120.0))
         .show(ui, |ui| {
             if pool.assets().is_empty() {
                 ui.weak("No media yet. Import files, or add the clips already on the decks.");
@@ -3274,7 +3347,9 @@ pub(super) fn draw_bin(
                     let response = ui
                         .add_sized(
                             [ui.available_width(), 25.0],
-                            egui::Button::new(text)
+                            egui::Button::new(())
+                                .left_text(text)
+                                .truncate()
                                 .selected(pool.selected == Some(asset.id))
                                 .sense(egui::Sense::click_and_drag()),
                         )

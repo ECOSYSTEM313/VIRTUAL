@@ -83,60 +83,58 @@ impl AudvisStreamReceiver {
         if self.stream.is_none() {
             return Ok(None);
         }
-        loop {
-            if self.frame.is_none() {
-                match self.read_header() {
-                    Ok(false) => return Ok(None),
-                    Err(error) if is_disconnect(&error) => {
-                        self.disconnected();
-                        return Ok(None);
-                    }
-                    Err(error) => return Err(error),
-                    Ok(true) => self.frame = Some(validate_header(&self.header)?),
-                }
-                let (_, _, _, _, length) = self.frame.expect("validated frame header");
-                self.payload = Some(pool.acquire(length));
-                self.payload_read = 0;
-            }
-            match self.read_payload() {
+        if self.frame.is_none() {
+            match self.read_header() {
                 Ok(false) => return Ok(None),
                 Err(error) if is_disconnect(&error) => {
                     self.disconnected();
                     return Ok(None);
                 }
                 Err(error) => return Err(error),
-                Ok(true) => {
-                    let (width, height, sequence, timestamp, _) =
-                        self.frame.take().expect("validated frame header");
-                    self.header_read = 0;
-                    let first = *self.first_timestamp.get_or_insert(timestamp);
-                    let elapsed = timestamp.saturating_sub(first).min(i64::MAX as u64) as i64;
-                    let pts = MediaTime::new(elapsed, 1_000_000_000)
-                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                    if let Some(previous) = self.last_sequence {
-                        if let Ok(mut stats) = self.stats.lock() {
-                            stats.sequence_gaps = stats.sequence_gaps.saturating_add(
-                                sequence.saturating_sub(previous).saturating_sub(1),
-                            );
-                        }
-                    }
-                    self.last_sequence = Some(sequence);
-                    if let Ok(mut stats) = self.stats.lock() {
-                        stats.received = stats.received.saturating_add(1);
-                        stats.width = width;
-                        stats.height = height;
-                        stats.last_frame = Some(Instant::now());
-                    }
-                    self.payload_read = 0;
-                    return Ok(Some(AudvisFrame {
-                        pixels: RgbaFrame {
-                            extent: [width, height],
-                            data: self.payload.take().expect("completed frame buffer"),
-                        },
-                        pts,
-                        sequence,
-                    }));
+                Ok(true) => self.frame = Some(validate_header(&self.header)?),
+            }
+            let (_, _, _, _, length) = self.frame.expect("validated frame header");
+            self.payload = Some(pool.acquire(length));
+            self.payload_read = 0;
+        }
+        match self.read_payload() {
+            Ok(false) => Ok(None),
+            Err(error) if is_disconnect(&error) => {
+                self.disconnected();
+                Ok(None)
+            }
+            Err(error) => Err(error),
+            Ok(true) => {
+                let (width, height, sequence, timestamp, _) =
+                    self.frame.take().expect("validated frame header");
+                self.header_read = 0;
+                let first = *self.first_timestamp.get_or_insert(timestamp);
+                let elapsed = timestamp.saturating_sub(first).min(i64::MAX as u64) as i64;
+                let pts = MediaTime::new(elapsed, 1_000_000_000)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                if let Some(previous) = self.last_sequence
+                    && let Ok(mut stats) = self.stats.lock()
+                {
+                    stats.sequence_gaps = stats
+                        .sequence_gaps
+                        .saturating_add(sequence.saturating_sub(previous).saturating_sub(1));
                 }
+                self.last_sequence = Some(sequence);
+                if let Ok(mut stats) = self.stats.lock() {
+                    stats.received = stats.received.saturating_add(1);
+                    stats.width = width;
+                    stats.height = height;
+                    stats.last_frame = Some(Instant::now());
+                }
+                self.payload_read = 0;
+                Ok(Some(AudvisFrame {
+                    pixels: RgbaFrame {
+                        extent: [width, height],
+                        data: self.payload.take().expect("completed frame buffer"),
+                    },
+                    pts,
+                    sequence,
+                }))
             }
         }
     }

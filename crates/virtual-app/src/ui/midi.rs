@@ -15,166 +15,157 @@ pub(super) fn draw_midi(
     let any_connected = metrics.any_connected();
     let clock = metrics.clock;
     let midi = &mut *metrics.mapper;
-    egui::CollapsingHeader::new("MIDI control")
-        .default_open(false)
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Input");
+        let selected = inputs
+            .iter()
+            .find(|device| device.id == state.midi_device_id)
+            .map_or("No controller selected", |device| device.label.as_str());
+        egui::ComboBox::from_id_salt("midi-input-device")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for device in inputs {
+                    ui.selectable_value(
+                        &mut state.midi_device_id,
+                        device.id.clone(),
+                        &device.label,
+                    );
+                }
+            });
+        if buttons::midi_button(ui, "midi.refresh_inputs", "MIDI · Refresh inputs", |ui| {
+            ui.button("Refresh MIDI")
+        })
+        .clicked()
+        {
+            actions.push(UiAction::RefreshMidiInputs);
+        }
+        if selected_connected {
+            if ui.button("Disconnect").clicked() {
+                actions.push(UiAction::DisconnectMidiInput(state.midi_device_id.clone()));
+            }
+        } else if ui
+            .add_enabled(
+                !state.midi_device_id.is_empty(),
+                egui::Button::new("Connect"),
+            )
+            .clicked()
+        {
+            actions.push(UiAction::ConnectMidiInput(state.midi_device_id.clone()));
+        }
+        ui.weak(status);
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Learn target");
+        egui::ComboBox::from_id_salt("midi-learn-target")
+            .selected_text(midi_target_label(state.midi_target))
+            .show_ui(ui, |ui| {
+                for target in midi_targets() {
+                    ui.selectable_value(&mut state.midi_target, target, midi_target_label(target));
+                }
+            });
+        if midi.learning().is_some() {
+            ui.colored_label(ui.visuals().warn_fg_color, "Move a control…");
+            if ui.button("Cancel learn").clicked() {
+                actions.push(UiAction::MidiCancelLearn);
+            }
+        } else if ui
+            .add_enabled(any_connected, egui::Button::new("Learn"))
+            .clicked()
+        {
+            actions.push(UiAction::MidiLearn(state.midi_target));
+        }
+        if ui.button("Clear target").clicked() {
+            actions.push(UiAction::MidiClearTarget(state.midi_target));
+        }
+    });
+
+    let (received, dropped, parse_errors) = devices.iter().fold((0, 0, 0), |sums, device| {
+        (
+            sums.0 + device.stats.received,
+            sums.1 + device.stats.dropped,
+            sums.2 + device.stats.parse_errors,
+        )
+    });
+    ui.weak(format!(
+        "{} device(s) live · events {received} · dropped {dropped} · parse errors \
+         {parse_errors} · {} mapping(s)",
+        devices.iter().filter(|d| d.connected).count(),
+        midi.bindings.len()
+    ));
+
+    draw_clock_sync(ui, state, inputs, &clock, actions);
+
+    if midi.bindings.is_empty() {
+        ui.weak("No mappings yet. Learn a target here, or open MIDI in the top bar.");
+        return;
+    }
+    let mut remove = None;
+    let shared = midi.shared_sources();
+    egui::Grid::new("midi-mappings")
+        .striped(true)
+        .num_columns(8)
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Input");
-                let selected = inputs
-                    .iter()
-                    .find(|device| device.id == state.midi_device_id)
-                    .map_or("No controller selected", |device| device.label.as_str());
-                egui::ComboBox::from_id_salt("midi-input-device")
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for device in inputs {
-                            ui.selectable_value(
-                                &mut state.midi_device_id,
-                                device.id.clone(),
-                                &device.label,
-                            );
-                        }
-                    });
-                if buttons::midi_button(ui, "midi.refresh_inputs", "MIDI · Refresh inputs", |ui| {
-                    ui.button("Refresh MIDI")
-                })
-                .clicked()
-                {
-                    actions.push(UiAction::RefreshMidiInputs);
-                }
-                if selected_connected {
-                    if ui.button("Disconnect").clicked() {
-                        actions.push(UiAction::DisconnectMidiInput(state.midi_device_id.clone()));
-                    }
-                } else if ui
-                    .add_enabled(
-                        !state.midi_device_id.is_empty(),
-                        egui::Button::new("Connect"),
-                    )
-                    .clicked()
-                {
-                    actions.push(UiAction::ConnectMidiInput(state.midi_device_id.clone()));
-                }
-                ui.weak(status);
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Learn target");
-                egui::ComboBox::from_id_salt("midi-learn-target")
-                    .selected_text(midi_target_label(state.midi_target))
-                    .show_ui(ui, |ui| {
-                        for target in midi_targets() {
-                            ui.selectable_value(
-                                &mut state.midi_target,
-                                target,
-                                midi_target_label(target),
-                            );
-                        }
-                    });
-                if midi.learning().is_some() {
-                    ui.colored_label(ui.visuals().warn_fg_color, "Move a control…");
-                    if ui.button("Cancel learn").clicked() {
-                        actions.push(UiAction::MidiCancelLearn);
-                    }
-                } else if ui
-                    .add_enabled(any_connected, egui::Button::new("Learn"))
-                    .clicked()
-                {
-                    actions.push(UiAction::MidiLearn(state.midi_target));
-                }
-                if ui.button("Clear target").clicked() {
-                    actions.push(UiAction::MidiClearTarget(state.midi_target));
-                }
-            });
-
-            let (received, dropped, parse_errors) =
-                devices.iter().fold((0, 0, 0), |sums, device| {
-                    (
-                        sums.0 + device.stats.received,
-                        sums.1 + device.stats.dropped,
-                        sums.2 + device.stats.parse_errors,
-                    )
-                });
-            ui.weak(format!(
-                "{} device(s) live · events {received} · dropped {dropped} · parse errors \
-                 {parse_errors} · {} mapping(s)",
-                devices.iter().filter(|d| d.connected).count(),
-                midi.bindings.len()
-            ));
-
-            draw_clock_sync(ui, state, inputs, &clock, actions);
-
-            let mut remove = None;
-            let shared = midi.shared_sources();
-            egui::Grid::new("midi-mappings")
-                .striped(true)
-                .num_columns(8)
-                .show(ui, |ui| {
-                    ui.strong("Source");
-                    ui.strong("Target");
-                    ui.strong("Mode");
-                    ui.strong("Range");
-                    ui.strong("Invert");
-                    ui.strong("Pickup");
-                    ui.strong("");
-                    ui.end_row();
-                    for (index, binding) in midi.bindings.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "{} · ch {} · {:?} {}",
-                                binding.device,
-                                binding.channel + 1,
-                                binding.kind,
-                                binding.number
-                            ));
-                            if shared[index] {
-                                ui.colored_label(ui.visuals().warn_fg_color, "shared")
-                                    .on_hover_text("This control also drives another target.");
-                            }
-                        });
-                        ui.label(midi_target_label_for_state(binding.target, state));
-                        egui::ComboBox::from_id_salt(("midi-mode", index))
-                            .selected_text(mapping_mode_label(binding.mode))
-                            .show_ui(ui, |ui| {
-                                for mode in [
-                                    MappingMode::Continuous,
-                                    MappingMode::Momentary,
-                                    MappingMode::Toggle,
-                                    MappingMode::RelativeBinaryOffset,
-                                    MappingMode::RelativeTwosComplement,
-                                ] {
-                                    ui.selectable_value(
-                                        &mut binding.mode,
-                                        mode,
-                                        mapping_mode_label(mode),
-                                    );
-                                }
-                            });
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut binding.output_range[0])
-                                    .speed(0.01)
-                                    .range(-8.0..=8.0),
-                            );
-                            ui.label("–");
-                            ui.add(
-                                egui::DragValue::new(&mut binding.output_range[1])
-                                    .speed(0.01)
-                                    .range(-8.0..=8.0),
-                            );
-                        });
-                        ui.checkbox(&mut binding.invert, "");
-                        ui.checkbox(&mut binding.soft_takeover, "");
-                        if ui.small_button("Remove").clicked() {
-                            remove = Some(index);
-                        }
-                        ui.end_row();
+            ui.strong("Source");
+            ui.strong("Target");
+            ui.strong("Mode");
+            ui.strong("Range");
+            ui.strong("Invert");
+            ui.strong("Pickup");
+            ui.strong("");
+            ui.end_row();
+            for (index, binding) in midi.bindings.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "{} · ch {} · {:?} {}",
+                        binding.device,
+                        binding.channel + 1,
+                        binding.kind,
+                        binding.number
+                    ));
+                    if shared[index] {
+                        ui.colored_label(ui.visuals().warn_fg_color, "shared")
+                            .on_hover_text("This control also drives another target.");
                     }
                 });
-            if let Some(index) = remove {
-                actions.push(UiAction::MidiRemoveBinding(index));
+                ui.label(midi_target_label_for_state(binding.target, state));
+                egui::ComboBox::from_id_salt(("midi-mode", index))
+                    .selected_text(mapping_mode_label(binding.mode))
+                    .show_ui(ui, |ui| {
+                        for mode in [
+                            MappingMode::Continuous,
+                            MappingMode::Momentary,
+                            MappingMode::Toggle,
+                            MappingMode::RelativeBinaryOffset,
+                            MappingMode::RelativeTwosComplement,
+                        ] {
+                            ui.selectable_value(&mut binding.mode, mode, mapping_mode_label(mode));
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut binding.output_range[0])
+                            .speed(0.01)
+                            .range(-8.0..=8.0),
+                    );
+                    ui.label("–");
+                    ui.add(
+                        egui::DragValue::new(&mut binding.output_range[1])
+                            .speed(0.01)
+                            .range(-8.0..=8.0),
+                    );
+                });
+                ui.checkbox(&mut binding.invert, "");
+                ui.checkbox(&mut binding.soft_takeover, "");
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(index);
+                }
+                ui.end_row();
             }
         });
+    if let Some(index) = remove {
+        actions.push(UiAction::MidiRemoveBinding(index));
+    }
 }
 
 /// Beat-clock sync: follow an external clock, send one downstream, or both.

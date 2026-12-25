@@ -5,30 +5,33 @@
 //! path the parameter/modulation system takes later.
 
 mod audio;
+mod automation;
 pub(crate) mod buttons;
 mod clips;
 mod deck;
 mod diagnostics;
 pub(crate) mod drop_targets;
 mod generator;
+mod inspector;
 mod master_fx;
 mod midi;
 mod midi_manager;
 mod monitors;
+mod program;
 pub(crate) mod session;
 mod setup;
+#[cfg(test)]
+mod snapshots;
 pub mod theme;
 mod toolbar;
 mod video_input;
+mod widgets;
 
-use clips::{ClipGridContext, draw_clip_grid};
-use deck::{DeckControls, draw_deck};
-use master_fx::{draw_custom_effect, draw_master_modulation};
+use inspector::{InspectorTab, Performance};
 use midi::draw_midi;
 use midi_manager::draw_midi_manager;
 use setup::draw_setup;
 use theme::{CASCADE_STRIP_WIDTH, ResolvedDeckLayout, ThemePalette, ThemeState};
-use toolbar::draw_toolbar;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -52,9 +55,9 @@ use virtual_render::{
     BlendModeGroup, DeckEffects, DeckLfos, DeckPackageModulationRoute, DeckPackageSlot,
     DeckTransform, EffectDescriptor, EffectHistoryResource, EffectLfo, EffectParameterControl,
     EffectParameterValue, EffectPreset, EffectTarget, LayerBlendMode, LfoShaping, LfoWaveform,
-    MASTER_MODULATION_SOURCES, MOD_ROUTES_PER_DECK, MODULATION_SOURCES, MasterEffectChain,
-    MasterEffectKind, MasterEffectSlot, MasterLfo, MasterModulation, ModulationRoute,
-    SPECTRUM_SOURCE_OFFSET, SourceMode,
+    MASTER_MODULATION_SOURCES, MODULATION_SOURCES, MasterEffectChain, MasterEffectKind,
+    MasterEffectSlot, MasterLfo, MasterModulation, ModulationRoute, SPECTRUM_SOURCE_OFFSET,
+    SourceMode,
 };
 
 /// Session-only operator workspace; Show Mode always uses Performance.
@@ -70,6 +73,11 @@ pub(crate) enum Workspace {
 /// Everything the overlay owns. All plain data — no GPU handles, no channels.
 pub struct UiState {
     pub(crate) workspace: Workspace,
+    /// Session-only: the Performance inspector page and whether it shows all
+    /// four decks.
+    pub(crate) inspector: InspectorTab,
+    pub(crate) inspect_all_decks: bool,
+    automation_keyframe: Option<automation::SelectedKeyframe>,
     pub(crate) sequence: virtual_core::sequence::ShowSequence,
     /// Media the timeline edits with, independent of the deck clip grid.
     pub(crate) media_pool: crate::pool::MediaPool,
@@ -134,6 +142,7 @@ pub struct UiState {
     pub bpm: f64,
     pub quantization: Quantization,
     pub project_path: String,
+    pub(crate) recent_projects: crate::recent::RecentProjects,
     pub(crate) save_status: crate::project_save::SaveStatus,
     pub camera_device_id: String,
     pub audvis_stream_selected: bool,
@@ -199,6 +208,9 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             workspace: Workspace::default(),
+            inspector: InspectorTab::default(),
+            inspect_all_decks: false,
+            automation_keyframe: None,
             sequence: Default::default(),
             media_pool: Default::default(),
             audition: Default::default(),
@@ -252,6 +264,7 @@ impl Default for UiState {
             bpm: 120.0,
             quantization: Quantization::Immediate,
             project_path: "show.virtual".to_owned(),
+            recent_projects: Default::default(),
             save_status: crate::project_save::SaveStatus::default(),
             camera_device_id: virtual_media::default_camera_id().to_owned(),
             audvis_stream_selected: false,
@@ -472,6 +485,8 @@ pub enum UiAction {
     SaveProjectAs,
     OpenProject,
     BrowseOpenProject,
+    /// A show picked from File → Open recent.
+    OpenRecentProject(PathBuf),
     RecoverProject,
     RefreshSessionRecoveries,
     RestoreSessionRecovery(usize),
@@ -720,45 +735,21 @@ pub(crate) fn layer_step(order: &mut [u8; 4], deck: u8, up: bool) {
     }
 }
 
-/// Bottom-to-top deck stacking, plus one deck pinned over the crossfade.
-/// `compact` drops the per-deck arrows for the master toolbar.
-pub(super) fn draw_layer_order(
+/// Deck stacking, top layer first, plus one deck pinned over the crossfade.
+fn draw_layer_order(
     ui: &mut egui::Ui,
     state: &mut UiState,
     palette: &ThemePalette,
     midi_map: &MidiMapUi,
     actions: &mut Vec<UiAction>,
-    compact: bool,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.strong("LAYERS").on_hover_text(
-            "Stacking order within each crossfade bus, bottom to top. \
-             Click a deck to bring it to the top. PIN draws a deck over the \
-             crossfaded mix so crossfades and auto blends never fade it out.",
-        );
-        if !compact {
-            ui.weak("bottom");
-        }
-        for slot in 0..state.layer_order.len() {
-            let index = state.layer_order[slot];
-            let deck = DeckId::ALL[usize::from(index)];
-            let color = palette.deck_color(deck);
-            if !compact
-                && mappable(
-                    ui,
-                    midi_map,
-                    ControlTarget::DeckLayerDown(index),
-                    actions,
-                    |ui| {
-                        ui.add_enabled(slot > 0, egui::Button::new("◀").small())
-                            .on_hover_text(format!("Move deck {} down one layer", deck.label()))
-                    },
-                )
-                .clicked()
-            {
-                layer_step(&mut state.layer_order, index, false);
-            }
-            let top = slot + 1 == state.layer_order.len();
+    for (slot, index) in state.layer_order.into_iter().enumerate().rev() {
+        let deck = DeckId::ALL[usize::from(index)];
+        let name = deck.label();
+        let color = palette.deck_color(deck);
+        let top = slot + 1 == state.layer_order.len();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             if mappable(
                 ui,
                 midi_map,
@@ -766,69 +757,72 @@ pub(super) fn draw_layer_order(
                 actions,
                 |ui| {
                     ui.add(
-                        egui::Button::new(egui::RichText::new(deck.label()).strong())
-                            .fill(palette.control_tint(color, if top { 0.45 } else { 0.15 }))
-                            .stroke(egui::Stroke::new(1.0, color))
-                            .min_size(egui::vec2(28.0, 0.0)),
+                        egui::Button::new(widgets::strong(ui, name).color(color))
+                            .min_size(egui::vec2(26.0, 0.0)),
                     )
-                    .on_hover_text(format!("Bring deck {} to the top layer", deck.label()))
+                    .on_hover_text(format!("Bring deck {name} to the top layer"))
                 },
             )
             .clicked()
             {
                 layer_to_top(&mut state.layer_order, index);
             }
-            if !compact
-                && mappable(
-                    ui,
-                    midi_map,
-                    ControlTarget::DeckLayerUp(index),
-                    actions,
-                    |ui| {
-                        ui.add_enabled(!top, egui::Button::new("▶").small())
-                            .on_hover_text(format!("Move deck {} up one layer", deck.label()))
-                    },
-                )
+            ui.weak(match slot {
+                0 => "Bottom",
+                _ if top => "Top",
+                _ => "",
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let pinned = state.pinned_deck == Some(deck);
+                if mappable(ui, midi_map, ControlTarget::DeckPin(index), actions, |ui| {
+                    ui.selectable_label(pinned, "Pin").on_hover_text(format!(
+                        "{} deck {name} over the crossfaded mix, so crossfades never fade it out",
+                        if pinned { "Unpin" } else { "Pin" },
+                    ))
+                })
                 .clicked()
-            {
-                layer_step(&mut state.layer_order, index, true);
-            }
-            let pinned = state.pinned_deck == Some(deck);
-            if mappable(ui, midi_map, ControlTarget::DeckPin(index), actions, |ui| {
-                ui.add(
-                    egui::Button::new(egui::RichText::new("PIN").small())
-                        .selected(pinned)
-                        .fill(palette.control_tint(color, if pinned { 0.55 } else { 0.08 })),
-                )
-                .on_hover_text(format!(
-                    "{} deck {} over the crossfaded mix",
-                    if pinned { "Unpin" } else { "Pin" },
-                    deck.label()
-                ))
-            })
-            .clicked()
-            {
-                state.pinned_deck = (!pinned).then_some(deck);
-            }
-            if !compact {
-                ui.add_space(4.0);
-            }
-        }
-        if !compact {
-            ui.weak("top");
-        }
-        let changed =
-            state.layer_order != virtual_render::DEFAULT_LAYER_ORDER || state.pinned_deck.is_some();
-        if mappable(ui, midi_map, ControlTarget::LayerReset, actions, |ui| {
-            ui.add_enabled(changed || midi_map.active, egui::Button::new("Reset"))
-                .on_hover_text("Restore A–D stacking and unpin")
-        })
-        .clicked()
-        {
-            state.layer_order = virtual_render::DEFAULT_LAYER_ORDER;
-            state.pinned_deck = None;
-        }
-    });
+                {
+                    state.pinned_deck = (!pinned).then_some(deck);
+                }
+                for (target, enabled, up, label, hint) in [
+                    (
+                        ControlTarget::DeckLayerDown(index),
+                        slot > 0,
+                        false,
+                        "↓",
+                        "Move down one layer",
+                    ),
+                    (
+                        ControlTarget::DeckLayerUp(index),
+                        !top,
+                        true,
+                        "↑",
+                        "Move up one layer",
+                    ),
+                ] {
+                    if mappable(ui, midi_map, target, actions, |ui| {
+                        ui.add_enabled(enabled, egui::Button::new(label))
+                            .on_hover_text(hint)
+                    })
+                    .clicked()
+                    {
+                        layer_step(&mut state.layer_order, index, up);
+                    }
+                }
+            });
+        });
+    }
+    let changed =
+        state.layer_order != virtual_render::DEFAULT_LAYER_ORDER || state.pinned_deck.is_some();
+    if mappable(ui, midi_map, ControlTarget::LayerReset, actions, |ui| {
+        ui.add_enabled(changed || midi_map.active, egui::Button::new("Reset order"))
+            .on_hover_text("Restore A–D stacking and unpin")
+    })
+    .clicked()
+    {
+        state.layer_order = virtual_render::DEFAULT_LAYER_ORDER;
+        state.pinned_deck = None;
+    }
 }
 
 pub(super) fn mappable(
@@ -951,443 +945,117 @@ pub fn draw(
         },
     );
 
-    egui::CentralPanel::default().show(root_ui, |ui| {
+    if state.show_mode {
+        state.workspace = Workspace::Performance;
+    }
     let midi_map = buttons::current_map().expect("buttons::begin_frame runs first");
-            draw_toolbar(ui, state, clips, &metrics, palette, &midi_map, &mut actions);
-            if state.show_mode {
-                state.workspace = Workspace::Performance;
-            }
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut state.workspace, Workspace::Performance, "Performance");
-                if !state.show_mode {
-                    ui.selectable_value(&mut state.workspace, Workspace::Session, "Session / Edit");
-                    ui.selectable_value(&mut state.workspace, Workspace::Audio, "Audio");
-                    ui.selectable_value(&mut state.workspace, Workspace::Setup, "Setup / Connections");
-                }
+    let chrome = |margin: egui::Margin| {
+        egui::Frame::new()
+            .fill(palette.surface)
+            .inner_margin(margin)
+    };
+    egui::Panel::top("top-bar")
+        .exact_size(toolbar::TOP_BAR_HEIGHT)
+        .frame(chrome(egui::Margin::symmetric(12, 0)))
+        .show(root_ui, |ui| {
+            toolbar::draw_top_bar(ui, state, &metrics, palette, &midi_map, &mut actions);
+        });
+    egui::Panel::bottom("status-bar")
+        .exact_size(toolbar::STATUS_BAR_HEIGHT)
+        .frame(chrome(egui::Margin::symmetric(12, 0)))
+        .show(root_ui, |ui| {
+            toolbar::draw_status_bar(ui, state, clips, &metrics, palette);
+        });
+    if toolbar::has_notices(state) {
+        egui::Panel::top("notices")
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.surface_tint(palette.warning, 0.10))
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
+            )
+            .show(root_ui, |ui| {
+                toolbar::draw_notices(ui, state, palette, &mut actions);
             });
-            if state.session_editor.armed {
-                ui.horizontal(|ui| {
-                    ui.colored_label(palette.warning, "SESSION CONTROLS PROGRAM");
-                    if ui.button("Release timeline").clicked() {
-                        state.session_editor.armed = false;
-                        state.session_editor.playing = false;
-                    }
-                });
-            }
-            if state.workspace != Workspace::Session {
-            ui.horizontal(|ui| {
-                ui.label("A");
-                mappable(ui, &midi_map, ControlTarget::Crossfader, &mut actions, |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut state.crossfader, 0.0..=1.0)
-                            .text("crossfader")
-                            .clamping(egui::SliderClamping::Always),
-                    )
-                });
-                ui.label("B");
-                buttons::midi_toggle(
-                    ui,
-                    "mixer.equal_power",
-                    "Mixer · Equal power",
-                    &mut state.equal_power,
-                    |ui, value| ui.checkbox(value, "equal power"),
-                );
-                if buttons::midi_button(ui, "mixer.center", "Mixer · Center crossfader", |ui| {
-                    ui.button("Center")
-                })
-                .clicked()
-                {
-                    state.crossfader = 0.5;
-                }
-            });
-            draw_layer_order(ui, state, &palette, &midi_map, &mut actions, false);
-            ui.horizontal(|ui| {
-                mappable(ui, &midi_map, ControlTarget::MasterOpacity, &mut actions, |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut state.master_opacity, 0.0..=1.0)
-                            .text("master")
-                            .clamping(egui::SliderClamping::Always),
-                    )
-                });
-                let blackout = mappable(
-                    ui,
-                    &midi_map,
-                    ControlTarget::MasterBlackout,
-                    &mut actions,
-                    |ui| ui.selectable_label(state.blackout, "BLACKOUT"),
-                );
-                if blackout.clicked() {
-                    state.blackout = !state.blackout;
-                }
-                mappable(
-                    ui,
-                    &midi_map,
-                    ControlTarget::MasterFreeze,
-                    &mut actions,
-                    |ui| ui.checkbox(&mut state.master_freeze, "master freeze"),
-                );
-            });
-            }
-            egui::ScrollArea::both()
-                .id_salt("performance-editor")
-                .auto_shrink([false, false])
-                .max_height(ui.available_height())
-                .show(ui, |ui| {
-            ui.separator();
-            if state.workspace == Workspace::Setup {
-                ui.heading("Setup / Connections");
-                ui.weak("AudVis bridge: OSC input 127.0.0.1:9000; feedback target 127.0.0.1:9001.");
-                draw_setup(ui, state, mixer, &midi_map, &mut actions, &mut metrics);
-                return;
-            }
-            if state.workspace == Workspace::Audio {
-                audio::draw_audio_panel(
-                    ui, state,
-                    audio::AudioPanelContext {
-                        inputs: metrics.audio_inputs,
-                        status: metrics.audio_status,
-                        connected: metrics.audio_connected,
-                        snapshot: metrics.audio_snapshot,
-                        visual: metrics.audio_visual,
-                        palette,
-                    },
-                    &mut actions,
-                );
-                return;
-            }
-            if state.workspace == Workspace::Session {
-                monitors::draw_session(ui, state);
-                ui.separator();
-                if ui.available_width() >= 900.0 {
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui(egui::vec2(220.0, 340.0), |ui| {
-                            session::draw_bin(ui, state, clips, &mut actions);
-                        });
-                        ui.separator();
-                        ui.vertical(|ui| {
-                            session::draw(ui, state, &mut actions);
-                            session::draw_chroma_key(ui, state);
-                            session::draw_stop_motion(ui, state);
-                        });
+    }
+    // The timeline has its own monitors; everywhere else the live mix stays in
+    // view and in reach.
+    let workspace = state.workspace;
+    if workspace != Workspace::Session {
+        let width = (root_ui.available_width() * 0.25).clamp(250.0, 400.0);
+        egui::Panel::right("program")
+            .default_size(width)
+            .size_range(230.0..=640.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.background)
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(root_ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("program-strip")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        program::draw_program(ui, state, palette, &midi_map, &mut actions);
                     });
-                } else {
-                    session::draw_bin(ui, state, clips, &mut actions);
-                    ui.separator();
-                    session::draw(ui, state, &mut actions);
-                    session::draw_chroma_key(ui, state);
-                    session::draw_stop_motion(ui, state);
+            });
+    }
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(palette.background)
+                .inner_margin(egui::Margin::same(10)),
+        )
+        .show(root_ui, |ui| {
+            match workspace {
+                Workspace::Performance => {}
+                Workspace::Session => {
+                    session::draw_workspace(ui, state, clips, &mut actions);
                 }
-                return;
+                Workspace::Audio | Workspace::Setup => {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("workspace", workspace == Workspace::Audio))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if workspace == Workspace::Setup {
+                                draw_setup(ui, state, &mut actions, &mut metrics);
+                                return;
+                            }
+                            audio::draw_audio_panel(
+                                ui,
+                                state,
+                                audio::AudioPanelContext {
+                                    inputs: metrics.audio_inputs,
+                                    status: metrics.audio_status,
+                                    connected: metrics.audio_connected,
+                                    snapshot: metrics.audio_snapshot,
+                                    visual: metrics.audio_visual,
+                                    palette,
+                                },
+                                &mut actions,
+                            );
+                        });
+                }
             }
-            monitors::draw(ui, state, mixer, clips, transports, &mut actions);
-            draw_clip_grid(
-                ui,
+            let mut performance = Performance {
                 state,
                 mixer,
                 clips,
-                ClipGridContext {
-                    launches,
-                    midi_map: &midi_map,
-                    cameras: metrics.cameras,
-                    camera_status: metrics.camera_status,
-                    camera_recordings: metrics.camera_recordings,
-                },
+                launches,
+                transports,
+                metrics: &metrics,
+                midi_map: &midi_map,
+                palette,
+            };
+            let performing = workspace == Workspace::Performance;
+            if performing {
+                performance.draw(ui, &mut actions);
+            }
+            performance.deliver_hidden_presses(
+                ui,
+                performing,
+                workspace != Workspace::Session,
                 &mut actions,
             );
-
-            ui.separator();
-            {
-                let layout = state.theme.deck_layout.resolve(ui.available_width());
-                let selected_deck = mixer.selected();
-                let transforms_ref = &mut state.transforms;
-                let blend_modes_ref = &mut state.blend_modes;
-                let solo_ref = &mut state.solo;
-                let bypassed_ref = &mut state.bypassed;
-                let effects_ref = &mut state.effects;
-                let lfos_ref = &mut state.lfos;
-                let mod_sources = state.mod_sources;
-                let deck_packages_ref = &mut state.deck_packages;
-                let deck_effect_packages = &state.deck_effect_packages;
-                let generator_stats = metrics.generator_stats;
-                let generator_windows_ref = &mut state.generator_windows;
-                let actions_ref = &mut actions;
-                let mut deck_strip = |ui: &mut egui::Ui, deck_id: DeckId| {
-                    draw_deck(
-                        ui,
-                        mixer,
-                        deck_id,
-                        DeckControls {
-                            palette,
-                            midi_map: &midi_map,
-                            show_mode: state.show_mode,
-                            transport: &mut transports[deck_id.index()],
-                            transform: &mut transforms_ref[deck_id.index()],
-                            blend_mode: &mut blend_modes_ref[deck_id.index()],
-                            solo: &mut solo_ref[deck_id.index()],
-                            bypassed: &mut bypassed_ref[deck_id.index()],
-                            effects: &mut effects_ref[deck_id.index()],
-                            lfos: &mut lfos_ref[deck_id.index()],
-                            mod_sources: mod_sources[deck_id.index()],
-                            package: &mut deck_packages_ref[deck_id.index()],
-                            packages: deck_effect_packages,
-                            generator: generator_stats[deck_id.index()],
-                            generator_window: &mut generator_windows_ref[deck_id.index()],
-                        },
-                        actions_ref,
-                    );
-                };
-                ui.strong(format!(
-                    "SELECTED DECK {} · PERFORMANCE CONTROLS & FX",
-                    selected_deck.label()
-                ));
-                if state.master_freeze {
-                    ui.colored_label(
-                        palette.warning,
-                        "PROGRAM FROZEN · Deck FX and source changes are staged until master freeze is released.",
-                    );
-                }
-                deck_strip(ui, selected_deck);
-
-                if !state.show_mode {
-                    egui::CollapsingHeader::new("Other deck editors")
-                        .default_open(false)
-                        .show(ui, |ui| match layout {
-                            ResolvedDeckLayout::Cascade => {
-                                egui::ScrollArea::horizontal()
-                                    .id_salt("other-deck-cascade")
-                                    .show(ui, |ui| {
-                                        ui.horizontal_top(|ui| {
-                                            for deck_id in DeckId::ALL
-                                                .into_iter()
-                                                .filter(|id| *id != selected_deck)
-                                            {
-                                                ui.allocate_ui_with_layout(
-                                                    egui::vec2(CASCADE_STRIP_WIDTH, 10.0),
-                                                    egui::Layout::top_down(egui::Align::Min),
-                                                    |ui| {
-                                                        ui.set_width(CASCADE_STRIP_WIDTH);
-                                                        deck_strip(ui, deck_id);
-                                                    },
-                                                );
-                                            }
-                                        });
-                                    });
-                            }
-                            ResolvedDeckLayout::Grid => {
-                                egui::Grid::new("other-decks")
-                                    .num_columns(2)
-                                    .spacing([12.0, 12.0])
-                                    .show(ui, |ui| {
-                                        for (index, deck_id) in DeckId::ALL
-                                            .into_iter()
-                                            .filter(|id| *id != selected_deck)
-                                            .enumerate()
-                                        {
-                                            deck_strip(ui, deck_id);
-                                            if index % 2 == 1 {
-                                                ui.end_row();
-                                            }
-                                        }
-                                    });
-                            }
-                            ResolvedDeckLayout::Stack => {
-                                for deck_id in DeckId::ALL
-                                    .into_iter()
-                                    .filter(|id| *id != selected_deck)
-                                {
-                                    deck_strip(ui, deck_id);
-                                }
-                            }
-                        });
-                }
-            }
-
-            ui.separator();
-            if !state.show_mode {
-                egui::CollapsingHeader::new("Master effects")
-                .default_open(false)
-                .show(ui, |ui| {
-                    let effect_packages = &state.effect_packages;
-                    let master_effects = &mut state.master_effects;
-                    let slot_count = master_effects.slots.len();
-                    let mut reorder = None;
-                    for index in 0..slot_count {
-                        ui.group(|ui| {
-                            let slot = &mut master_effects.slots[index];
-                            ui.horizontal(|ui| {
-                                ui.monospace(format!("{}", index + 1));
-                                egui::ComboBox::from_id_salt(format!("master-fx-kind-{index}"))
-                                    .selected_text(slot.kind.label())
-                                    .show_ui(ui, |ui| {
-                                        for kind in MasterEffectKind::ALL {
-                                            ui.selectable_value(
-                                                &mut slot.kind,
-                                                kind,
-                                                kind.label(),
-                                            );
-                                        }
-                                    });
-                                buttons::midi_toggle(
-                                    ui,
-                                    &format!("master.slot.{index}.bypass"),
-                                    &format!("Master slot {} · Bypass", index + 1),
-                                    &mut slot.bypassed,
-                                    |ui, value| ui.checkbox(value, "Bypass"),
-                                );
-                                ui.add(
-                                    egui::Slider::new(&mut slot.mix, 0.0..=1.0).text("wet"),
-                                );
-                                if buttons::midi_button(
-                                    ui,
-                                    &format!("master.slot.{index}.up"),
-                                    &format!("Master slot {} · Move up", index + 1),
-                                    |ui| ui.add_enabled(index > 0, egui::Button::new("↑")),
-                                )
-                                .clicked()
-                                {
-                                    reorder = Some((index, index - 1));
-                                }
-                                if buttons::midi_button(
-                                    ui,
-                                    &format!("master.slot.{index}.down"),
-                                    &format!("Master slot {} · Move down", index + 1),
-                                    |ui| {
-                                        ui.add_enabled(
-                                            index + 1 < slot_count,
-                                            egui::Button::new("↓"),
-                                        )
-                                    },
-                                )
-                                .clicked()
-                                {
-                                    reorder = Some((index, index + 1));
-                                }
-                            });
-                            if slot.kind == MasterEffectKind::Blur {
-                                ui.add(
-                                    egui::Slider::new(&mut slot.amount, 0.0..=32.0)
-                                        .text("radius px"),
-                                );
-                            } else if slot.kind == MasterEffectKind::Feedback {
-                                ui.add(
-                                    egui::Slider::new(&mut slot.feedback, 0.0..=0.99)
-                                        .text("persistence"),
-                                );
-                            } else if slot.kind == MasterEffectKind::Custom {
-                                draw_custom_effect(
-                                    ui,
-                                    index,
-                                    slot,
-                                    effect_packages,
-                                    palette,
-                                    &mut actions,
-                                );
-                            }
-                        });
-                    }
-                    if let Some((from, to)) = reorder {
-                        master_effects.slots.swap(from, to);
-                    }
-                    if buttons::midi_button(
-                        ui,
-                        "master.reset_effects",
-                        "Master · Reset effects",
-                        |ui| ui.button("Reset master effects"),
-                    )
-                    .clicked()
-                    {
-                        *master_effects = MasterEffectChain::default();
-                    }
-                    master_effects.sanitize();
-                    ui.weak(
-                        "Blur uses fixed ping-pong textures allocated with the composition target.",
-                    );
-                    draw_master_modulation(
-                        ui,
-                        &mut state.master_modulation,
-                        master_effects,
-                        effect_packages,
-                        palette,
-                        state.master_mod_sources,
-                    );
-                    ui.separator();
-                    ui.label("Effect package");
-                    ui.text_edit_singleline(&mut state.effect_manifest_path);
-                    ui.horizontal(|ui| {
-                        if buttons::midi_button(
-                            ui,
-                            "master.refresh_registry",
-                            "Master · Refresh effect registry",
-                            |ui| ui.button("Refresh registry"),
-                        )
-                        .clicked()
-                        {
-                            actions.push(UiAction::RefreshEffectRegistry);
-                        }
-                        if buttons::midi_button(
-                            ui,
-                            "master.watch_manifest",
-                            "Master · Watch effect package",
-                            |ui| ui.button("Watch"),
-                        )
-                        .clicked()
-                        {
-                            actions.push(UiAction::WatchEffectManifest);
-                        }
-                        if buttons::midi_button(
-                            ui,
-                            "master.reload_manifest",
-                            "Master · Reload effect package",
-                            |ui| ui.button("Reload now"),
-                        )
-                        .clicked()
-                        {
-                            actions.push(UiAction::ReloadEffectManifest);
-                        }
-                    });
-                    ui.weak(&state.effect_registry_status);
-                    if state.effect_reload_status.contains("rejected") {
-                        ui.colored_label(palette.warning, &state.effect_reload_status);
-                    } else {
-                        ui.weak(&state.effect_reload_status);
-                    }
-                });
-            } else {
-                egui::CollapsingHeader::new("LIVE MASTER EFFECTS")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        for (index, slot) in state.master_effects.slots.iter_mut().enumerate() {
-                            let label = if slot.kind == MasterEffectKind::Custom {
-                                state
-                                    .effect_packages
-                                    .iter()
-                                    .find(|package| package.id == slot.package_id)
-                                    .map_or("Missing custom package", |package| {
-                                        package.name.as_str()
-                                    })
-                            } else {
-                                slot.kind.label()
-                            };
-                            ui.horizontal(|ui| {
-                                ui.monospace(format!("{}", index + 1));
-                                ui.strong(label);
-                                buttons::midi_toggle(
-                                    ui,
-                                    &format!("master.slot.{index}.bypass"),
-                                    &format!("Master slot {} · Bypass", index + 1),
-                                    &mut slot.bypassed,
-                                    |ui, value| ui.checkbox(value, "Bypass"),
-                                );
-                                ui.add(egui::Slider::new(&mut slot.mix, 0.0..=1.0).text("wet"));
-                            });
-                        }
-                        state.master_effects.sanitize();
-                        ui.weak(
-                            "Effect choice, order and advanced parameters are locked in Show Mode.",
-                        );
-                    });
-            }
-            });
         });
     if !state.show_mode {
         state.theme.editor_ui(ctx);

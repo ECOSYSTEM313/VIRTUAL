@@ -10,7 +10,7 @@ pub(super) fn draw_output_health(
     palette: ThemePalette,
 ) {
     egui::CollapsingHeader::new("Output health")
-        .default_open(false)
+        .default_open(true)
         .show(ui, |ui| {
             let health = &metrics.output_health;
             let (status, color) = if !state.output_enabled {
@@ -55,19 +55,25 @@ pub(super) fn draw_runtime_summary(
     state: &UiState,
     metrics: &PerformanceMetrics<'_>,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(format!("{:.1} fps", state.fps.fps()));
-        ui.label(format!("frame {}", metrics.frame_time.frame));
-        ui.label(format!("{:.2}s", metrics.frame_time.elapsed));
-        ui.separator();
-        ui.label("Select a slot, then drag a movie or folder onto this window.");
-        if !metrics.folder_status.is_empty() {
-            ui.separator();
-            ui.weak(metrics.folder_status);
-        }
-        ui.separator();
-        ui.label(format!("first-frame ready {}/32", state.preloaded_count()));
-    });
+    ui.label(format!(
+        "{:.1} fps · frame {} · up {:.0} s",
+        state.fps.fps(),
+        metrics.frame_time.frame,
+        metrics.frame_time.elapsed
+    ));
+    ui.label(format!(
+        "Clips ready to launch {}/32",
+        state.preloaded_count()
+    ));
+    ui.label(format!(
+        "Beat {:.2} · phase {:.2} · bar {:.2}",
+        metrics.tempo.beat_at(metrics.now_seconds),
+        metrics.tempo.beat_phase(metrics.now_seconds),
+        metrics.tempo.bar_phase(metrics.now_seconds)
+    ));
+    if !metrics.folder_status.is_empty() {
+        ui.weak(metrics.folder_status);
+    }
 }
 
 pub(super) fn draw_pipeline_health(ui: &mut egui::Ui, metrics: &PerformanceMetrics<'_>) {
@@ -82,8 +88,9 @@ pub(super) fn draw_pipeline_health(ui: &mut egui::Ui, metrics: &PerformanceMetri
         .map(|stats| stats.repeated)
         .sum();
     let late: u64 = metrics.scheduler_stats.iter().map(|stats| stats.late).sum();
-    ui.separator();
-    ui.label(format!("drop {dropped} · repeat {repeated} · late {late}"));
+    ui.label(format!(
+        "Frames dropped {dropped} · repeated {repeated} · late {late}"
+    ));
 
     let allocated: u64 = metrics
         .frame_pool_stats
@@ -110,15 +117,13 @@ pub(super) fn draw_pipeline_health(ui: &mut egui::Ui, metrics: &PerformanceMetri
         .iter()
         .map(|stats| stats.allocated_bytes)
         .sum();
-    ui.separator();
     ui.label(format!(
-        "RGBA pool alloc {allocated} · reuse {reused} · live {in_flight} · discard {discarded} · {:.1} MiB",
+        "Frame pool allocated {allocated} · reused {reused} · live {in_flight} · discarded {discarded} · {:.1} MiB",
         bytes as f64 / (1024.0 * 1024.0)
     ));
     let packages = metrics.deck_package_stats;
-    ui.separator();
     ui.label(format!(
-        "deck packages selected {} · executed {} · invisible culled {} · bypass/dry {} · unavailable {}",
+        "Deck effects selected {} · executed {} · invisible culled {} · bypass/dry {} · unavailable {}",
         packages.selected,
         packages.executed,
         packages.culled_invisible,
@@ -141,9 +146,9 @@ pub(super) fn draw_pipeline_health(ui: &mut egui::Ui, metrics: &PerformanceMetri
             })
             .collect::<Vec<_>>();
         if !samples.is_empty() {
-            ui.weak(format!("deck GPU timing · {}", samples.join(" · ")));
+            ui.weak(format!("Deck GPU timing · {}", samples.join(" · ")));
         }
     } else {
-        ui.weak("deck GPU timing unavailable on this adapter");
+        ui.weak("Deck GPU timing unavailable on this adapter");
     }
 }

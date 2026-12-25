@@ -1,20 +1,470 @@
-//! Always-visible show controls and release preflight summary.
+//! Always-visible show controls: the top bar, notices and the status bar with
+//! its release preflight summary.
 
-use virtual_core::{ClockSource, ControlTarget};
+use virtual_core::{ClockSource, ControlTarget, Quantization};
 use virtual_media::{CLIPS_PER_DECK, ClipAddress, ClipBank, DeckId};
 
-use super::buttons::{midi_button, midi_nav_button};
+use super::buttons::{self, midi_button, midi_nav_button};
 use super::theme::ThemePalette;
-use super::{MidiMapUi, PerformanceMetrics, UiAction, UiState, draw_layer_order, mappable};
+use super::{MidiMapUi, PerformanceMetrics, UiAction, UiState, Workspace, mappable, widgets};
 
-pub(super) fn draw_toolbar(
+pub(super) const TOP_BAR_HEIGHT: f32 = 44.0;
+pub(super) const STATUS_BAR_HEIGHT: f32 = 24.0;
+
+pub(super) fn draw_top_bar(
     ui: &mut egui::Ui,
     state: &mut UiState,
-    clips: &ClipBank,
     metrics: &PerformanceMetrics<'_>,
     palette: ThemePalette,
     midi_map: &MidiMapUi,
     actions: &mut Vec<UiAction>,
+) {
+    let wide = ui.available_width() >= 1200.0;
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let font = super::theme::fonts::semibold(ui.ctx(), 15.0);
+        ui.label(
+            egui::RichText::new("VIRTUAL")
+                .font(font)
+                .extra_letter_spacing(1.2)
+                .color(palette.strong_text),
+        );
+        ui.add_space(6.0);
+        draw_file_menu(ui, state, metrics, actions);
+        ui.add_space(6.0);
+        for (workspace, label) in [
+            (Workspace::Performance, "Perform"),
+            (Workspace::Session, "Edit"),
+            (Workspace::Audio, "Audio"),
+            (Workspace::Setup, "Setup"),
+        ] {
+            if (!state.show_mode || workspace == Workspace::Performance)
+                && widgets::tab(ui, state.workspace == workspace, label).clicked()
+            {
+                state.workspace = workspace;
+            }
+        }
+        ui.separator();
+        draw_tempo(ui, state, metrics, palette, midi_map, actions);
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // Right to left: the emergency control owns the corner.
+            if mappable(ui, midi_map, ControlTarget::MasterBlackout, actions, |ui| {
+                let text = widgets::strong(ui, "BLACKOUT").color(if state.blackout {
+                    egui::Color32::WHITE
+                } else {
+                    palette.danger
+                });
+                ui.add(
+                    egui::Button::new(text)
+                        .fill(if state.blackout {
+                            palette.danger
+                        } else {
+                            palette.control_tint(palette.danger, 0.14)
+                        })
+                        .stroke(egui::Stroke::new(1.0, palette.danger))
+                        .min_size(egui::vec2(84.0, 28.0)),
+                )
+                .on_hover_text("Emergency program blackout (B)")
+            })
+            .clicked()
+            {
+                state.blackout = !state.blackout;
+            }
+            if mappable(ui, midi_map, ControlTarget::MasterFreeze, actions, |ui| {
+                toggle(ui, state.master_freeze, "Freeze", palette.warning, palette)
+                    .on_hover_text("Hold the current program frame (Space)")
+            })
+            .clicked()
+            {
+                state.master_freeze = !state.master_freeze;
+            }
+            if midi_button(ui, "toolbar.show_mode", "Toolbar · Show Mode", |ui| {
+                toggle(ui, state.show_mode, "Show mode", palette.success, palette)
+                    .on_hover_text("Lock setup, media management and structural effect editors")
+            })
+            .clicked()
+            {
+                state.show_mode = !state.show_mode;
+                if state.show_mode {
+                    state.audio_learn = None;
+                    state.midi_map_mode = false;
+                    state.midi_manager_open = false;
+                    actions.push(UiAction::MidiCancelLearn);
+                }
+            }
+            if !state.show_mode {
+                ui.separator();
+                if midi_nav_button(ui, "toolbar.appearance", "Toolbar · Appearance", |ui| {
+                    ui.selectable_label(state.theme.editor_open, "Theme")
+                        .on_hover_text("Colours, text size and spacing")
+                })
+                .clicked()
+                {
+                    state.theme.editor_open = !state.theme.editor_open;
+                }
+                if midi_nav_button(ui, "toolbar.midi_manager", "Toolbar · MIDI Manager", |ui| {
+                    ui.selectable_label(state.midi_manager_open, "MIDI")
+                        .on_hover_text("Open the MIDI Manager window")
+                })
+                .clicked()
+                {
+                    state.midi_manager_open = !state.midi_manager_open;
+                }
+            }
+            if wide && metrics.audio_connected {
+                ui.separator();
+                let audio = metrics.audio_snapshot.analysis;
+                // Reversed by the right-to-left layout.
+                for (label, value) in [
+                    ("Hit", audio.transient),
+                    ("High", audio.high),
+                    ("Mid", audio.mid),
+                    ("Bass", audio.bass),
+                    ("Level", audio.rms),
+                ] {
+                    level_bar(ui, label, value, palette);
+                }
+            }
+        });
+    });
+}
+
+fn draw_file_menu(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    metrics: &PerformanceMetrics<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let command = if cfg!(target_os = "macos") {
+        ["⌘O", "⌘S", "⇧⌘S"]
+    } else {
+        ["Ctrl+O", "Ctrl+S", "Ctrl+Shift+S"]
+    };
+    let editable = !state.show_mode;
+    ui.menu_button("File", |ui| {
+        ui.set_min_width(190.0);
+        menu_item(
+            ui,
+            actions,
+            editable,
+            "Open…",
+            command[0],
+            UiAction::BrowseOpenProject,
+        );
+        ui.add_enabled_ui(
+            editable && !state.recent_projects.paths().is_empty(),
+            |ui| {
+                ui.menu_button("Open recent", |ui| {
+                    for path in state.recent_projects.paths() {
+                        let name = path.file_stem().unwrap_or(path.as_os_str());
+                        if ui
+                            .button(name.to_string_lossy())
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            actions.push(UiAction::OpenRecentProject(path.clone()));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Clear list").clicked() {
+                        state.recent_projects.clear();
+                        ui.close();
+                    }
+                });
+            },
+        );
+        ui.separator();
+        menu_item(ui, actions, true, "Save", command[1], UiAction::SaveProject);
+        menu_item(
+            ui,
+            actions,
+            editable,
+            "Save As…",
+            command[2],
+            UiAction::SaveProjectAs,
+        );
+        if metrics.recovery_available {
+            menu_item(
+                ui,
+                actions,
+                editable,
+                "Recover autosave",
+                "",
+                UiAction::RecoverProject,
+            );
+        }
+    });
+}
+
+fn menu_item(
+    ui: &mut egui::Ui,
+    actions: &mut Vec<UiAction>,
+    enabled: bool,
+    label: &str,
+    keys: &str,
+    action: UiAction,
+) {
+    let button = egui::Button::new(label).shortcut_text(keys);
+    if ui.add_enabled(enabled, button).clicked() {
+        actions.push(action);
+        ui.close();
+    }
+}
+
+fn toggle(
+    ui: &mut egui::Ui,
+    on: bool,
+    label: &str,
+    color: egui::Color32,
+    palette: ThemePalette,
+) -> egui::Response {
+    let text = widgets::strong(ui, label);
+    ui.add(
+        egui::Button::new(text)
+            .fill(if on {
+                palette.control_tint(color, 0.45)
+            } else {
+                palette.control
+            })
+            .stroke(egui::Stroke::new(
+                1.0,
+                if on { color } else { palette.stroke },
+            ))
+            .min_size(egui::vec2(0.0, 28.0)),
+    )
+}
+
+/// Slim vertical meter; its name is in the tooltip.
+fn level_bar(ui: &mut egui::Ui, label: &str, value: f32, palette: ThemePalette) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(6.0, 24.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 2.0, palette.extreme);
+    let value = if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut lit = rect;
+    lit.set_top(rect.bottom() - rect.height() * value);
+    ui.painter().rect_filled(
+        lit,
+        2.0,
+        if value > 0.92 {
+            palette.danger
+        } else {
+            palette.success
+        },
+    );
+    response.on_hover_text(format!("Audio input · {label} {:.0}%", value * 100.0));
+}
+
+fn draw_tempo(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    metrics: &PerformanceMetrics<'_>,
+    palette: ThemePalette,
+    midi_map: &MidiMapUi,
+    actions: &mut Vec<UiAction>,
+) {
+    // While an external clock drives the show the tempo is read-only:
+    // anything typed here would be overwritten by the next pulse.
+    let external = state.midi_clock_source == ClockSource::MidiInput && metrics.midi.clock.locked;
+    // Below this the right-hand controls need the room; the hidden buttons
+    // still answer to their controller mappings.
+    let compact = ui.ctx().content_rect().width() < 1180.0;
+    let bar = metrics.tempo.bar_phase(metrics.now_seconds);
+    let beats = metrics.tempo.beats_per_bar().clamp(1, 8);
+    let (lamps, response) =
+        ui.allocate_exact_size(egui::vec2(beats as f32 * 9.0, 12.0), egui::Sense::hover());
+    for beat in 0..beats {
+        let lit = (bar * f64::from(beats)) as u32 == beat;
+        ui.painter().circle_filled(
+            egui::pos2(lamps.left() + 4.0 + beat as f32 * 9.0, lamps.center().y),
+            3.0,
+            match (lit, beat) {
+                (true, 0) => palette.accent,
+                (true, _) => palette.text,
+                _ => palette.control,
+            },
+        );
+    }
+    response.on_hover_text(match state.midi_clock_source {
+        ClockSource::Internal => "Beat · internal clock".to_owned(),
+        ClockSource::MidiInput => format!(
+            "Beat · MIDI clock · {}",
+            metrics
+                .midi
+                .clock
+                .following
+                .unwrap_or("waiting for a clock")
+        ),
+        ClockSource::AbletonLink => format!("Beat · Ableton Link · {} peer(s)", state.link_peers),
+    });
+    ui.add_enabled(
+        !external,
+        egui::DragValue::new(&mut state.bpm)
+            .range(20.0..=400.0)
+            .speed(0.25)
+            .fixed_decimals(1)
+            .suffix(" BPM"),
+    );
+    if mappable(ui, midi_map, ControlTarget::TapTempo, actions, |ui| {
+        ui.add_enabled(!external, egui::Button::new("Tap"))
+            .on_hover_text("Tap along with the beat")
+    })
+    .clicked()
+    {
+        actions.push(UiAction::TapTempo);
+    }
+    for (key, name, label, hint, action) in [
+        (
+            "tempo.half",
+            "Tempo · Half",
+            "÷2",
+            "Half tempo",
+            UiAction::HalfTempo,
+        ),
+        (
+            "tempo.double",
+            "Tempo · Double",
+            "×2",
+            "Double tempo",
+            UiAction::DoubleTempo,
+        ),
+    ] {
+        let clicked = if compact {
+            buttons::pressed(key, name) && !external
+        } else {
+            midi_button(ui, key, name, |ui| {
+                ui.add_enabled(!external, egui::Button::new(label))
+                    .on_hover_text(hint)
+            })
+            .clicked()
+        };
+        if clicked {
+            actions.push(action);
+        }
+    }
+    const CHOICES: [(Quantization, &str, &str, &str); 3] = [
+        (
+            Quantization::Immediate,
+            "tempo.quantize.immediate",
+            "Quantize · Immediate",
+            "Now",
+        ),
+        (
+            Quantization::Beat,
+            "tempo.quantize.beat",
+            "Quantize · Next beat",
+            "Next beat",
+        ),
+        (
+            Quantization::Bar,
+            "tempo.quantize.bar",
+            "Quantize · Next bar",
+            "Next bar",
+        ),
+    ];
+    let current = CHOICES
+        .iter()
+        .find(|choice| choice.0 == state.quantization)
+        .map_or("Now", |choice| choice.3);
+    egui::ComboBox::from_id_salt("launch-quantize")
+        .width(84.0)
+        .selected_text(current)
+        .show_ui(ui, |ui| {
+            for (choice, key, name, label) in CHOICES {
+                buttons::midi_select(ui, key, name, &mut state.quantization, choice, label);
+            }
+        })
+        .response
+        .on_hover_text("When launched clips and scenes start");
+    // Stay mappable while the picker is closed.
+    for (choice, key, name, _) in CHOICES {
+        if buttons::pressed(key, name) {
+            state.quantization = choice;
+        }
+    }
+}
+
+/// Whether [`draw_notices`] has anything to say.
+pub(super) fn has_notices(state: &UiState) -> bool {
+    state.save_status.error.is_some()
+        || state.session_editor.armed
+        || state.master_freeze
+        || state.midi_map_mode
+        || state.audio_learn.is_some()
+}
+
+/// Conditions that change what the controls do, on their own strip.
+pub(super) fn draw_notices(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    palette: ThemePalette,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if let Some((path, error)) = &state.save_status.error {
+            ui.colored_label(
+                palette.danger,
+                format!("Save failed · {}: {error}", path.display()),
+            );
+            if midi_button(
+                ui,
+                "toolbar.dismiss_save_error",
+                "Toolbar · Dismiss save error",
+                |ui| ui.button("Dismiss"),
+            )
+            .clicked()
+            {
+                state.save_status.error = None;
+            }
+        }
+        if state.session_editor.armed {
+            ui.colored_label(palette.warning, "The timeline is driving Program");
+            if ui.button("Release timeline").clicked() {
+                state.session_editor.armed = false;
+                state.session_editor.playing = false;
+            }
+        }
+        if state.master_freeze {
+            ui.colored_label(
+                palette.warning,
+                "Program frozen · changes are staged until you release Freeze",
+            );
+        }
+        if let Some(learn) = state.audio_learn {
+            ui.colored_label(
+                palette.success,
+                format!(
+                    "Mapping {} · click any highlighted control to drive it from this band",
+                    virtual_core::audio_map_source_label(learn.source)
+                ),
+            );
+            if ui.button("Cancel").clicked() {
+                super::audio::cancel_learn(state);
+            }
+        } else if state.midi_map_mode {
+            ui.colored_label(
+                palette.accent,
+                "MIDI map · click a control, then move a knob · right-click clears",
+            );
+            if ui.button("Done").clicked() {
+                state.midi_map_mode = false;
+                actions.push(UiAction::MidiCancelLearn);
+            }
+        }
+    });
+}
+
+pub(super) fn draw_status_bar(
+    ui: &mut egui::Ui,
+    state: &UiState,
+    clips: &ClipBank,
+    metrics: &PerformanceMetrics<'_>,
+    palette: ThemePalette,
 ) {
     let mut missing_media = 0;
     let mut loading_media = 0;
@@ -43,332 +493,107 @@ pub(super) fn draw_toolbar(
         || state.deck_effect_reload_failed
         || state.effect_registry_errors > 0;
     let audio_missing = metrics.audio_required && !metrics.audio_connected;
-    let preflight_ready = preflight_ready([
-        !output_ready,
-        missing_media > 0,
-        loading_media > 0,
-        midi_waiting > 0,
-        audio_missing,
-        effect_rejected,
-        metrics.project_dirty,
-        state.save_status.pending > 0,
-        state.save_status.error.is_some(),
-    ]);
+    let blockers = [
+        (!output_ready, "output not ready".to_owned()),
+        (
+            missing_media > 0,
+            format!("{missing_media} missing clip(s)"),
+        ),
+        (
+            loading_media > 0,
+            format!("{loading_media} clip(s) loading"),
+        ),
+        (
+            midi_waiting > 0,
+            format!("{midi_waiting} MIDI device(s) absent"),
+        ),
+        (audio_missing, "audio input disconnected".to_owned()),
+        (effect_rejected, "effect package rejected".to_owned()),
+        (metrics.project_dirty, "unsaved changes".to_owned()),
+        (state.save_status.pending > 0, "saving".to_owned()),
+        (state.save_status.error.is_some(), "save failed".to_owned()),
+    ];
+    let ready = preflight_ready(blockers.each_ref().map(|(blocked, _)| *blocked));
 
-    ui.horizontal_wrapped(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                egui::RichText::new("VIRTUAL")
-                    .size(22.0)
-                    .strong()
-                    .color(palette.accent),
-            );
-            ui.weak("LIVE VISUAL PERFORMANCE SYSTEM");
-        });
-        ui.add_space(12.0);
-        status_dot(
-            ui,
-            &palette,
-            "PROGRAM",
-            state.output_enabled,
-            state.output_enabled && metrics.output_health.status != "Healthy",
-        );
-        status_dot(
-            ui,
-            &palette,
-            "AUDIO",
-            metrics.audio_connected,
-            metrics.audio_snapshot.callback_errors > 0,
-        );
-        status_dot(ui, &palette, "MIDI", metrics.midi.any_connected(), false);
-        status_dot(ui, &palette, "OSC", metrics.osc.connected, false);
-        // Lit while at least one NDI receiver watches; red when it failed.
-        status_dot(
-            ui,
-            &palette,
-            "NDI",
-            metrics.ndi.connections > 0,
-            metrics.ndi.error.is_some(),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Reverse insertion keeps the visible channel order A–D.
-            for deck in DeckId::ALL.into_iter().rev() {
-                let muted = &mut state.bypassed[deck.index()];
-                let name = ["A", "B", "C", "D"][deck.index()];
-                let color = palette.deck_color(deck);
-                let label = if *muted {
-                    format!("{name} · MUTED")
-                } else {
-                    format!("{name} · MUTE")
-                };
-                let target = ControlTarget::DeckMute(deck.index() as u8);
-                if mappable(ui, midi_map, target, actions, |ui| {
-                    ui.add(
-                        egui::Button::new(egui::RichText::new(label).strong())
-                            .selected(*muted)
-                            .fill(palette.control_tint(color, if *muted { 0.55 } else { 0.12 }))
-                            .stroke(egui::Stroke::new(1.0, color))
-                            .min_size(egui::vec2(94.0, 34.0)),
-                    )
-                    .on_hover_text(format!(
-                        "{} deck {name} in the program mix. Playback and channel settings are preserved.",
-                        if *muted { "Unmute" } else { "Mute" }
-                    ))
-                })
-                .clicked()
-                {
-                    *muted = !*muted;
-                }
-            }
-            ui.weak("CHANNEL MUTES");
-        });
-    });
-    ui.horizontal_wrapped(|ui| {
-        let blackout_fill = if state.blackout {
-            palette.danger
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let summary = if ready {
+            "Ready for show".to_owned()
         } else {
-            palette.control_tint(palette.danger, 0.18)
+            blockers
+                .iter()
+                .filter(|(blocked, _)| *blocked)
+                .map(|(_, reason)| reason.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ")
         };
-        if mappable(ui, midi_map, ControlTarget::MasterBlackout, actions, |ui| {
-            ui.add(
-                egui::Button::new(
-                    egui::RichText::new("BLACKOUT")
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(blackout_fill)
-                .min_size(egui::vec2(104.0, 34.0)),
-            )
-            .on_hover_text("Emergency program blackout")
-        })
-        .clicked()
-        {
-            state.blackout = !state.blackout;
-        }
-        if mappable(ui, midi_map, ControlTarget::MasterFreeze, actions, |ui| {
-            ui.add(
-                egui::Button::new(if state.master_freeze {
-                    "Resume master"
-                } else {
-                    "Freeze master"
-                })
-                .selected(state.master_freeze),
-            )
-        })
-        .clicked()
-        {
-            state.master_freeze = !state.master_freeze;
-        }
-        ui.separator();
-        draw_layer_order(ui, state, &palette, midi_map, actions, true);
-        ui.separator();
-        if midi_nav_button(ui, "toolbar.open_output", "Toolbar · Open output", |ui| {
-            ui.button("Open output")
-                .on_hover_text("Reopen or bring forward the external program output window")
-        })
-        .clicked()
-        {
-            actions.push(UiAction::SetOutputEnabled(true));
-        }
-        if ui
-            .add_enabled(
-                state.output_enabled || state.output_locked,
-                egui::Button::new(if state.output_locked {
-                    "Unlock output"
-                } else {
-                    "Lock output"
-                })
-                .selected(state.output_locked),
-            )
-            .on_hover_text("Prevent closing or disabling the output until unlocked")
-            .clicked()
-        {
-            state.output_locked = !state.output_locked;
-        }
-        let show_label = if state.show_mode {
-            "EXIT SHOW MODE"
-        } else {
-            "SHOW MODE"
-        };
-        if midi_button(ui, "toolbar.show_mode", "Toolbar · Show Mode", |ui| {
-            ui.add(
-                egui::Button::new(egui::RichText::new(show_label).strong()).fill(
-                    if state.show_mode {
-                        palette.control_tint(palette.success, 0.36)
-                    } else {
-                        palette.control
-                    },
-                ),
-            )
-            .on_hover_text("Lock setup, media management and structural effect editors")
-        })
-        .clicked()
-        {
-            state.show_mode = !state.show_mode;
-            if state.show_mode {
-                state.audio_learn = None;
-                state.midi_map_mode = false;
-                state.midi_manager_open = false;
-                actions.push(UiAction::MidiCancelLearn);
-            }
-        }
-        if !state.show_mode {
-            if midi_nav_button(ui, "toolbar.appearance", "Toolbar · Appearance", |ui| {
-                ui.selectable_label(state.theme.editor_open, "Appearance")
-            })
-            .clicked()
-            {
-                state.theme.editor_open = !state.theme.editor_open;
-            }
-            if midi_nav_button(ui, "toolbar.midi_manager", "Toolbar · MIDI Manager", |ui| {
-                ui.selectable_label(state.midi_manager_open, "MIDI")
-                    .on_hover_text("Open the MIDI Manager window")
-            })
-            .clicked()
-            {
-                state.midi_manager_open = !state.midi_manager_open;
-            }
-            if state.midi_map_mode {
-                let response = ui.selectable_label(
-                    true,
-                    egui::RichText::new("MAP").strong().color(palette.accent),
-                );
-                if response
-                    .on_hover_text("MIDI map mode armed · click to exit")
-                    .clicked()
-                {
-                    state.midi_map_mode = false;
-                    actions.push(UiAction::MidiCancelLearn);
-                }
-            }
-        }
-        ui.weak(format!("{:.0} fps", state.fps.fps()));
-    });
-    ui.horizontal_wrapped(|ui| {
-        let external =
-            state.midi_clock_source == ClockSource::MidiInput && metrics.midi.clock.locked;
-        ui.add_enabled(
-            !external,
-            egui::DragValue::new(&mut state.bpm)
-                .range(20.0..=400.0)
-                .speed(0.25)
-                .suffix(" BPM"),
+        let preflight = widgets::lamp(
+            ui,
+            if ready {
+                palette.success
+            } else {
+                palette.warning
+            },
+            &summary,
         );
-        if mappable(ui, midi_map, ControlTarget::TapTempo, actions, |ui| {
-            ui.add_enabled(!external, egui::Button::new("Tap tempo"))
-                .on_hover_text("Tap with the DJ's beat; available in Show Mode")
-        })
-        .clicked()
-        {
-            actions.push(UiAction::TapTempo);
-        }
-        ui.weak(match state.midi_clock_source {
-            ClockSource::Internal => "Internal",
-            ClockSource::MidiInput => "MIDI clock",
-            ClockSource::AbletonLink => "Ableton Link",
-        });
-        if metrics.audio_connected {
-            ui.separator();
-            let audio = metrics.audio_snapshot.analysis;
-            for (label, value) in [
-                ("Level", audio.rms),
-                ("Bass", audio.bass),
-                ("Mid", audio.mid),
-                ("High", audio.high),
-                ("Hit", audio.transient),
-            ] {
-                ui.add(
-                    egui::ProgressBar::new(value)
-                        .text(label)
-                        .desired_width(72.0),
-                );
-            }
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.weak(metrics.gpu_info);
-        ui.separator();
-        ui.weak(metrics.runtime_status);
-    });
-    ui.horizontal_wrapped(|ui| {
-        if state.save_status.pending > 0 {
-            ui.spinner();
-            ui.label(format!("Saving · {} pending", state.save_status.pending));
-        }
-        if let Some((path, error)) = &state.save_status.error {
-            ui.colored_label(
-                palette.danger,
-                format!("Save failed · {}: {error}", path.display()),
-            );
-            if midi_button(
-                ui,
-                "toolbar.dismiss_save_error",
-                "Toolbar · Dismiss save error",
-                |ui| ui.button("Dismiss save error"),
-            )
-            .clicked()
-            {
-                state.save_status.error = None;
-            }
-        }
-        if !metrics.project_status.is_empty() {
-            ui.weak(metrics.project_status);
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        let (label, color) = if preflight_ready {
-            ("● PREFLIGHT READY", palette.success)
-        } else {
-            ("● PREFLIGHT ATTENTION", palette.warning)
-        };
-        ui.colored_label(color, egui::RichText::new(label).strong());
-        ui.separator();
-        ui.label(if output_ready {
-            "output healthy"
-        } else {
-            "output not ready"
-        });
-        ui.label(format!("missing {missing_media}"));
-        ui.label(format!("loading {loading_media}"));
-        ui.label(format!("MIDI waiting {midi_waiting}"));
-        if audio_missing {
-            ui.colored_label(palette.warning, "requested audio disconnected");
-        }
-        ui.label(if metrics.project_dirty {
-            "project modified"
-        } else {
-            "project saved"
-        });
         if effect_rejected {
-            ui.colored_label(palette.danger, "effect attention")
-                .on_hover_text(format!(
-                    "{}\n{}\n{}",
-                    state.effect_reload_status,
-                    state.deck_effect_reload_status,
-                    state.effect_registry_status
-                ));
+            preflight.on_hover_text(format!(
+                "{}\n{}\n{}",
+                state.effect_reload_status,
+                state.deck_effect_reload_status,
+                state.effect_registry_status
+            ));
+        } else {
+            preflight.on_hover_text("Show preflight");
         }
-        if state.show_mode {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.small(format!("{:.0} fps", state.fps.fps()))
+                .on_hover_text(format!("{}\n{}", metrics.gpu_info, metrics.runtime_status));
             ui.separator();
-            ui.colored_label(palette.success, "SHOW LOCKED");
-        }
+            // Lit while at least one NDI receiver watches; red when it failed.
+            for (label, on, failed) in [
+                (
+                    "NDI",
+                    metrics.ndi.connections > 0,
+                    metrics.ndi.error.is_some(),
+                ),
+                ("OSC", metrics.osc.connected, false),
+                ("MIDI", metrics.midi.any_connected(), false),
+                (
+                    "Audio",
+                    metrics.audio_connected,
+                    metrics.audio_snapshot.callback_errors > 0,
+                ),
+                (
+                    "Output",
+                    state.output_enabled,
+                    state.output_enabled && !output_ready,
+                ),
+            ] {
+                let color = if failed {
+                    palette.danger
+                } else if on {
+                    palette.success
+                } else {
+                    palette.idle
+                };
+                widgets::lamp(ui, color, label);
+            }
+            if !metrics.project_status.is_empty() {
+                ui.separator();
+                ui.add(
+                    egui::Label::new(egui::RichText::new(metrics.project_status).small().weak())
+                        .truncate(),
+                )
+                .on_hover_text(metrics.project_status);
+            }
+        });
     });
 }
 
 fn preflight_ready(blockers: [bool; 9]) -> bool {
     !blockers.into_iter().any(|blocked| blocked)
-}
-
-fn status_dot(ui: &mut egui::Ui, palette: &ThemePalette, label: &str, active: bool, warning: bool) {
-    let color = if warning {
-        palette.danger
-    } else if active {
-        palette.success
-    } else {
-        palette.idle
-    };
-    ui.label(egui::RichText::new("●").color(color));
-    ui.weak(label);
 }
 
 #[cfg(test)]

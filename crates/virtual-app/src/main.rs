@@ -15,6 +15,7 @@ mod pool;
 mod project;
 mod project_io;
 mod project_save;
+mod recent;
 mod recovery;
 mod runtime;
 mod sequence;
@@ -515,6 +516,7 @@ impl State {
         let workspace = paths::workspace_directory().context("open application workspace")?;
         let mut ui = ui::UiState::default();
         ui.theme.load_library();
+        ui.recent_projects = recent::RecentProjects::load_default();
         let effect_roots = effects::effect_resource_roots(&workspace);
         ui.effect_manifest_path = effects::bundled_processor_manifest(&effect_roots)
             .or_else(|| {
@@ -542,7 +544,8 @@ impl State {
             .unwrap_or_else(|| "No connected display".to_owned());
         let attrs = Window::default_attributes()
             .with_title("VIRTUAL")
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
+            .with_min_inner_size(winit::dpi::LogicalSize::new(1024.0, 640.0))
+            .with_inner_size(winit::dpi::LogicalSize::new(1440.0, 860.0));
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -609,6 +612,7 @@ impl State {
         ui.deck_effect_reload_status = compositor.deck_effect_reload_status().to_owned();
 
         let egui_ctx = egui::Context::default();
+        ui::theme::fonts::install(&egui_ctx);
         let egui_state = egui_winit::State::new(
             egui_ctx,
             egui::ViewportId::ROOT,
@@ -848,6 +852,7 @@ impl State {
         self.update_playback(now);
         self.process_session_audio();
         self.process_sequence(now);
+        self.apply_clip_automation(now);
         if let Some(input) = &self.audio_input {
             input.set_settings(self.ui.audio_analysis);
             self.audio_snapshot = input.snapshot();
@@ -900,7 +905,9 @@ impl State {
         };
         let mut actions = Vec::new();
         let output = ctx.run_ui(raw_input, |ui| {
-            actions = ui::draw(
+            // egui may lay a frame out twice and only the first pass sees
+            // the input, so keep what every pass asked for.
+            actions.extend(ui::draw(
                 ui,
                 &mut self.ui,
                 &mut self.mixer,
@@ -1009,7 +1016,7 @@ impl State {
                         topology_changes: self.output.health.topology_changes,
                     },
                 },
-            );
+            ));
         });
         let structure_after = StructuralSnapshot::capture(&self.ui, &self.mixer);
         structure_before.apply(&mut self.ui, &mut self.mixer);

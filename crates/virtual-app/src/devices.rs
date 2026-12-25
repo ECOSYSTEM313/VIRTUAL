@@ -4,13 +4,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 use virtual_core::{
     AudioBinding, AudioMapMode, ClockSource, ControlTarget, ControlUpdate, MAX_AUDIO_BINDINGS,
-    MidiRealtime, audio_map_source_label, effect_parameter_key,
+    MAX_AUTOMATION_LANES, MidiRealtime, audio_map_source_label, clip_position,
+    effect_parameter_key,
 };
 use virtual_io::{
     AudioInput, AudioInputSnapshot, MidiClockSender, MidiInputConnection, MidiInputMessage,
     discover_audio_inputs, discover_midi_inputs, discover_midi_outputs,
 };
-use virtual_media::{ClipAddress, DeckId};
+use virtual_media::{ClipAddress, ClipBank, DeckId, DeckTransport};
 use virtual_session::{CommandOperation, CommandOrigin};
 
 use super::{State, current_control_value, deck_id, set_effect_parameter};
@@ -131,6 +132,19 @@ impl State {
                     CommandOrigin::Automation("audio".to_owned()),
                     now,
                 );
+            }
+        }
+    }
+
+    /// Clip envelopes for this frame. Like continuous audio mappings they
+    /// stream, so they bypass the show journal; audio mappings run after them
+    /// and win when both drive one control.
+    pub(crate) fn apply_clip_automation(&mut self, now: Instant) {
+        for deck in DeckId::ALL {
+            let updates =
+                clip_automation_updates(&self.clips, &self.transports[deck.index()], deck);
+            for update in updates.into_iter().flatten() {
+                self.apply_control_update_unrecorded(update, now);
             }
         }
     }
@@ -970,6 +984,30 @@ fn effect_control_range(ui: &crate::ui::UiState, target: ControlTarget) -> Optio
     Some([parameter.minimum, parameter.maximum])
 }
 
+/// What the clip playing on `deck` drives right now. Pausing or freezing the
+/// deck releases its controls to the operator.
+fn clip_automation_updates(
+    clips: &ClipBank,
+    transport: &DeckTransport,
+    deck: DeckId,
+) -> [Option<ControlUpdate>; MAX_AUTOMATION_LANES] {
+    let mut updates = [None; MAX_AUTOMATION_LANES];
+    if !transport.playing || transport.frozen {
+        return updates;
+    }
+    let Some(automation) = clips
+        .active(deck)
+        .and_then(|slot| clips.automation(ClipAddress { deck, slot }))
+    else {
+        return updates;
+    };
+    let position = clip_position(transport.position, transport.in_point, transport.duration);
+    for (update, (target, value)) in updates.iter_mut().zip(automation.values_at(position)) {
+        *update = Some(ControlUpdate { target, value });
+    }
+    updates
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1078,5 +1116,40 @@ mod tests {
         for target in [ControlTarget::DeckMute(2), ControlTarget::DeckPin(2)] {
             assert!(command_for_control(ControlUpdate { target, value: 0.0 }).is_some());
         }
+    }
+
+    #[test]
+    fn envelopes_play_with_their_clip_and_release_a_paused_deck() {
+        let deck = DeckId::ALL[1];
+        let address = ClipAddress { deck, slot: 2 };
+        let mut clips = ClipBank::default();
+        let mut automation = virtual_core::ClipAutomation::default();
+        let lane = automation
+            .lane_for(ControlTarget::DeckLevel(1), 0.0)
+            .unwrap();
+        lane.set_keyframe(virtual_core::AutomationKeyframe::new(1.0, 1.0));
+        assert!(clips.set_automation(address, automation));
+        // A trimmed clip: the curve spans 2 s to 6 s, not the whole file.
+        let mut transport = DeckTransport {
+            playing: true,
+            position: 5.0,
+            in_point: 2.0,
+            duration: Some(6.0),
+            ..Default::default()
+        };
+        // Loaded but not the clip on the deck.
+        let none = clip_automation_updates(&clips, &transport, deck);
+        assert!(none.iter().all(Option::is_none));
+
+        clips.restore_active(deck, Some(2));
+        let updates = clip_automation_updates(&clips, &transport, deck);
+        let update = updates[0].unwrap();
+        assert_eq!(update.target, ControlTarget::DeckLevel(1));
+        assert!((update.value - 0.75).abs() < 1.0e-6);
+        assert!(updates[1..].iter().all(Option::is_none));
+
+        transport.playing = false;
+        let paused = clip_automation_updates(&clips, &transport, deck);
+        assert!(paused.iter().all(Option::is_none));
     }
 }

@@ -6,7 +6,8 @@ validated WGSL custom effect-package runtime.
 
 Repository: <https://github.com/deastrobooking/VIRTUAL>
 
-Licensed under [GPL-2.0-or-later](LICENSE). Ableton Link tempo/phase
+Licensed under [GPL-2.0-or-later](LICENSE). The interface typeface, Inter, is
+under the [SIL Open Font License](crates/virtual-app/assets/fonts/Inter-LICENSE.txt). Ableton Link tempo/phase
 synchronization is available under MIDI → Clock sync → Ableton Link.
 See [Link setup and validation](docs/ABLETON_LINK.md).
 

@@ -55,7 +55,7 @@ try {
     try {
         Copy-Item "$Release/virtual.exe" $Bundle
         Copy-Item "$ProjectRoot/effects", "$ProjectRoot/docs" $Bundle -Recurse
-        Copy-Item "$ProjectRoot/LICENSE", "$ProjectRoot/README.md" $Bundle
+        Copy-Item "$ProjectRoot/LICENSE", "$ProjectRoot/README.md", "$ProjectRoot/crates/virtual-app/assets/fonts/Inter-LICENSE.txt" $Bundle
         New-Item -ItemType File "$Bundle/virtual-portable" | Out-Null
         # The manifest is minimal; copying its complete DLL set also includes
         # dependencies loaded dynamically rather than through the PE import table.

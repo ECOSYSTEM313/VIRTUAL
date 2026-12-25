@@ -22,59 +22,24 @@ pub(super) fn draw_audio_panel(
     actions: &mut Vec<UiAction>,
 ) {
     decay_peaks(ui, state, &context.snapshot.analysis.bands);
-    let id = ui.make_persistent_id("audio-spectrum-panel");
-    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
-        .show_header(ui, |ui| {
-            ui.label(
-                egui::RichText::new("AUDIO SPECTRUM")
-                    .strong()
-                    .color(context.palette.accent),
-            );
-            mini_spectrum(ui, &context.snapshot.analysis.bands, context.connected);
-            let mapped = state
-                .audio_map
-                .bindings
-                .iter()
-                .filter(|binding| binding.enabled)
-                .count();
-            if context.connected {
-                ui.weak(format!("{mapped} mapping(s) live"));
-            } else {
-                ui.colored_label(context.palette.warning, "input not connected");
-            }
-        })
-        .body(|ui| {
-            ui.add_enabled_ui(!state.show_mode, |ui| {
-                draw_input_row(ui, state, &context, actions);
-            });
-            ui.separator();
-            draw_signal_views(ui, state, &context);
-            ui.separator();
-            draw_spectrum(ui, state, &context);
-            ui.separator();
-            draw_response(ui, state, &context);
-            ui.separator();
-            ui.add_enabled_ui(!state.show_mode, |ui| {
-                draw_mappings(ui, state, &context);
-            });
-            if state.show_mode {
-                ui.weak("Audio device and mapping edits are locked in Show Mode.");
-            }
-        });
-    if let Some(learn) = state.audio_learn {
-        ui.horizontal(|ui| {
-            ui.colored_label(
-                context.palette.success,
-                format!(
-                    "Mapping {} · click any highlighted control to drive it from this band",
-                    audio_map_source_label(learn.source)
-                ),
-            );
-            if ui.button("Cancel").clicked() {
-                cancel_learn(state);
-            }
-        });
+    if state.show_mode {
+        ui.weak("Audio device and mapping edits are locked in Show Mode.");
     }
+    widgets::card(ui, "Input", |ui| {
+        ui.add_enabled_ui(!state.show_mode, |ui| {
+            draw_input_row(ui, state, &context, actions);
+        });
+    });
+    widgets::card(ui, "Signal", |ui| draw_signal_views(ui, state, &context));
+    widgets::card(ui, "Bands", |ui| draw_spectrum(ui, state, &context));
+    widgets::card(ui, "Mappings", |ui| {
+        ui.add_enabled_ui(!state.show_mode, |ui| {
+            draw_mappings(ui, state, &context);
+        });
+    });
+    widgets::card(ui, "Input response", |ui| {
+        draw_response(ui, state, &context)
+    });
 }
 
 /// Floor of the fine spectrum display in dBFS.
@@ -173,13 +138,13 @@ fn draw_signal_views(ui: &mut egui::Ui, state: &mut UiState, context: &AudioPane
         }
     });
 
-    let width = ui.available_width().clamp(420.0, 880.0);
+    let width = ui.available_width().max(320.0);
     if let Some(band) = spectrum_curve(ui, state, &visual, width) {
         start_learn(state, band);
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        let scope_width = (width * 0.22).clamp(120.0, 200.0);
+        let scope_width = (width * 0.22).clamp(120.0, 260.0);
         waveform_history(ui, &visual, width - scope_width - 8.0, context.palette);
         oscilloscope(ui, &visual, scope_width, context.palette);
     });
@@ -440,29 +405,6 @@ fn band_color(band: usize) -> egui::Color32 {
     egui::ecolor::Hsva::new(hue, 0.72, 0.95, 1.0).into()
 }
 
-fn mini_spectrum(ui: &mut egui::Ui, bands: &[f32; SPECTRUM_BANDS], connected: bool) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(96.0, 16.0), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
-    let width = rect.width() / SPECTRUM_BANDS as f32;
-    for (band, value) in bands.iter().enumerate() {
-        let value = if connected {
-            value.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let left = rect.left() + band as f32 * width;
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(left + 1.0, rect.bottom() - value * rect.height()),
-                egui::pos2(left + width - 1.0, rect.bottom()),
-            ),
-            1.0,
-            band_color(band),
-        );
-    }
-}
-
 fn draw_input_row(
     ui: &mut egui::Ui,
     state: &mut UiState,
@@ -571,7 +513,7 @@ fn draw_spectrum(ui: &mut egui::Ui, state: &mut UiState, context: &AudioPanelCon
     let bands = context.snapshot.analysis.bands;
     let decibels = state.audio_analysis.spectrum_decibels;
     let range_db = state.audio_analysis.spectrum_range_db;
-    let width = ui.available_width().clamp(420.0, 880.0);
+    let width = ui.available_width().max(320.0);
     ui.allocate_ui_with_layout(
         egui::vec2(width, 0.0),
         egui::Layout::top_down(egui::Align::Min),
@@ -831,67 +773,61 @@ pub(super) fn cancel_learn(state: &mut UiState) {
 }
 
 fn draw_response(ui: &mut egui::Ui, state: &mut UiState, context: &AudioPanelContext<'_>) {
-    egui::CollapsingHeader::new("Input response · gain, smoothing, normalization")
-        .id_salt("audio-response")
-        .default_open(false)
-        .show(ui, |ui| {
-            let analysis = &mut state.audio_analysis;
-            ui.horizontal_wrapped(|ui| {
-                ui.add(egui::Slider::new(&mut analysis.gain, 0.0..=16.0).text("gain"));
-                ui.add(egui::Slider::new(&mut analysis.noise_floor, 0.0..=0.5).text("noise floor"));
-                ui.add(
-                    egui::Slider::new(&mut analysis.attack_ms, 1.0..=2_000.0)
-                        .text("attack ms")
-                        .logarithmic(true),
-                );
-                ui.add(
-                    egui::Slider::new(&mut analysis.release_ms, 1.0..=5_000.0)
-                        .text("release ms")
-                        .logarithmic(true),
-                );
-                ui.add(
-                    egui::Slider::new(&mut analysis.transient_sensitivity, 0.0..=16.0)
-                        .text("transient"),
-                );
-            });
-            ui.horizontal_wrapped(|ui| {
-                buttons::midi_toggle(
-                    ui,
-                    "audio.normalization",
-                    "Audio · Adaptive normalization",
-                    &mut analysis.normalization,
-                    |ui, value| ui.checkbox(value, "Adaptive normalization"),
-                );
-                ui.add_enabled_ui(analysis.normalization, |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut analysis.normalization_target, 0.05..=1.0)
-                            .text("target RMS"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut analysis.normalization_speed_ms, 10.0..=10_000.0)
-                            .text("adapt ms")
-                            .logarithmic(true),
-                    );
-                });
-            });
-            let snapshot = context.snapshot.analysis;
-            ui.horizontal_wrapped(|ui| {
-                for (label, value) in [
-                    ("Bass", snapshot.bass),
-                    ("Mid", snapshot.mid),
-                    ("High", snapshot.high),
-                ] {
-                    ui.add(
-                        egui::ProgressBar::new(value)
-                            .text(format!("{label} {value:.2}"))
-                            .desired_width(120.0),
-                    );
-                }
-            });
-            ui.weak(
-                "Attack and release smooth every band. Bands and the three broad meters are also mod-matrix sources on every deck and the master.",
+    let analysis = &mut state.audio_analysis;
+    ui.horizontal_wrapped(|ui| {
+        ui.add(egui::Slider::new(&mut analysis.gain, 0.0..=16.0).text("gain"));
+        ui.add(egui::Slider::new(&mut analysis.noise_floor, 0.0..=0.5).text("noise floor"));
+        ui.add(
+            egui::Slider::new(&mut analysis.attack_ms, 1.0..=2_000.0)
+                .text("attack ms")
+                .logarithmic(true),
+        );
+        ui.add(
+            egui::Slider::new(&mut analysis.release_ms, 1.0..=5_000.0)
+                .text("release ms")
+                .logarithmic(true),
+        );
+        ui.add(
+            egui::Slider::new(&mut analysis.transient_sensitivity, 0.0..=16.0).text("transient"),
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        buttons::midi_toggle(
+            ui,
+            "audio.normalization",
+            "Audio · Adaptive normalization",
+            &mut analysis.normalization,
+            |ui, value| ui.checkbox(value, "Adaptive normalization"),
+        );
+        ui.add_enabled_ui(analysis.normalization, |ui| {
+            ui.add(
+                egui::Slider::new(&mut analysis.normalization_target, 0.05..=1.0)
+                    .text("target RMS"),
+            );
+            ui.add(
+                egui::Slider::new(&mut analysis.normalization_speed_ms, 10.0..=10_000.0)
+                    .text("adapt ms")
+                    .logarithmic(true),
             );
         });
+    });
+    let snapshot = context.snapshot.analysis;
+    ui.horizontal_wrapped(|ui| {
+        for (label, value) in [
+            ("Bass", snapshot.bass),
+            ("Mid", snapshot.mid),
+            ("High", snapshot.high),
+        ] {
+            ui.add(
+                egui::ProgressBar::new(value)
+                    .text(format!("{label} {value:.2}"))
+                    .desired_width(120.0),
+            );
+        }
+    });
+    ui.weak(
+        "Attack and release smooth every band. Bands and the three broad meters are also mod-matrix sources on every deck and the master.",
+    );
     state.audio_analysis = state.audio_analysis.sanitized();
 }
 
@@ -953,8 +889,8 @@ fn draw_mappings(ui: &mut egui::Ui, state: &mut UiState, context: &AudioPanelCon
             )
     };
     ui.horizontal_wrapped(|ui| {
-        ui.strong(format!(
-            "Band mappings · {}/{MAX_AUDIO_BINDINGS}",
+        ui.weak(format!(
+            "{} of {MAX_AUDIO_BINDINGS} used",
             state.audio_map.bindings.len()
         ));
         let can_add = state.audio_map.bindings.len() < MAX_AUDIO_BINDINGS;
@@ -1106,7 +1042,7 @@ fn draw_mappings(ui: &mut egui::Ui, state: &mut UiState, context: &AudioPanelCon
                                 }),
                         );
                         if ui
-                            .small_button("✕")
+                            .small_button("×")
                             .on_hover_text("Remove mapping")
                             .clicked()
                         {

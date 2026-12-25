@@ -125,6 +125,53 @@ pub enum ControlTarget {
     UiButton(u64),
 }
 
+impl ControlTarget {
+    /// The deck this target belongs to, or `None` for mix-wide targets.
+    pub fn deck(self) -> Option<u8> {
+        let mut target = self;
+        target.deck_mut().map(|deck| *deck)
+    }
+
+    /// The same control on another deck; mix-wide targets are unchanged.
+    pub fn on_deck(mut self, to: u8) -> Self {
+        if let Some(deck) = self.deck_mut() {
+            *deck = to;
+        }
+        self
+    }
+
+    fn deck_mut(&mut self) -> Option<&mut u8> {
+        match self {
+            Self::DeckLevel(deck)
+            | Self::DeckPlay(deck)
+            | Self::DeckFreeze(deck)
+            | Self::DeckSpeed(deck)
+            | Self::DeckSelect(deck)
+            | Self::DeckRestart(deck)
+            | Self::DeckMute(deck)
+            | Self::DeckPin(deck)
+            | Self::DeckLayerTop(deck)
+            | Self::DeckLayerUp(deck)
+            | Self::DeckLayerDown(deck)
+            | Self::ClipLaunch { deck, .. }
+            | Self::EffectParameter { deck, .. }
+            | Self::LfoParameter { deck, .. }
+            | Self::ModRouteParameter { deck, .. }
+            | Self::GeneratorParameter { deck, .. }
+            | Self::DeckEffectParameter { deck, .. } => Some(deck),
+            Self::Crossfader
+            | Self::MasterOpacity
+            | Self::MasterBlackout
+            | Self::MasterFreeze
+            | Self::TapTempo
+            | Self::SceneLaunch(_)
+            | Self::MasterEffectParameter { .. }
+            | Self::LayerReset
+            | Self::UiButton(_) => None,
+        }
+    }
+}
+
 /// Stable identity for a package parameter across manifest reordering.
 pub fn effect_parameter_key(package_id: &str, parameter_id: &str) -> u64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;

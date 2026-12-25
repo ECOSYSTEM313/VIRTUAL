@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use virtual_core::{
-    AUDIO_MAP_SOURCES, FIXED_DECK_EFFECT_PARAMETER_COUNT, MAX_AUDIO_BINDINGS, SPECTRUM_BANDS,
+    AUDIO_MAP_SOURCES, FIXED_DECK_EFFECT_PARAMETER_COUNT, MAX_AUDIO_BINDINGS,
+    MAX_AUTOMATION_KEYFRAMES, MAX_AUTOMATION_LANES, SPECTRUM_BANDS,
 };
 use virtual_graph::ProjectGraph;
 
@@ -429,6 +430,21 @@ impl ProjectFile {
                             })
                     }),
                 ),
+                (
+                    "clip_automation",
+                    deck.clip_automation.iter().any(|clip| {
+                        clip.slot >= CLIPS_PER_DECK
+                            || clip.lanes.len() > MAX_AUTOMATION_LANES
+                            || clip.lanes.iter().any(|lane| {
+                                !valid_control_target(lane.target)
+                                    || lane.keyframes.len() > MAX_AUTOMATION_KEYFRAMES
+                                    || lane.keyframes.iter().any(|key| {
+                                        !(0.0..=1.0).contains(&key.position)
+                                            || !key.value.is_finite()
+                                    })
+                            })
+                    }),
+                ),
             ];
             if let Some((field, _)) = invalid.iter().find(|(_, invalid)| *invalid) {
                 return Err(ProjectError::InvalidValue(format!(
@@ -783,10 +799,10 @@ impl Default for ThemeAppearanceProject {
     fn default() -> Self {
         Self {
             colors: Default::default(),
-            element_outline: 1.25,
-            text_outline: 0.5,
+            element_outline: 1.0,
+            text_outline: 0.0,
             text_scale: 1.0,
-            corner_radius: 6,
+            corner_radius: 5,
         }
     }
 }
@@ -819,7 +835,7 @@ impl ThemeAppearanceProject {
 impl Default for ThemeProject {
     fn default() -> Self {
         Self {
-            preset: "nocturne".to_owned(),
+            preset: "graphite".to_owned(),
             accent: None,
             density: "cozy".to_owned(),
             deck_layout: "auto".to_owned(),
@@ -1160,6 +1176,9 @@ pub struct DeckProject {
     pub clips: Vec<Option<PathBuf>>,
     #[serde(default = "default_clip_playback")]
     pub clip_playback: Vec<ClipPlaybackProject>,
+    /// Envelopes of the clips that have any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clip_automation: Vec<ClipAutomationProject>,
     pub selected_slot: usize,
     pub active_slot: Option<usize>,
     pub level: f32,
@@ -1192,6 +1211,7 @@ impl Default for DeckProject {
         Self {
             clips: vec![None; CLIPS_PER_DECK],
             clip_playback: default_clip_playback(),
+            clip_automation: Vec::new(),
             selected_slot: 0,
             active_slot: None,
             level: 1.0,
@@ -1286,6 +1306,39 @@ impl Default for ClipPlaybackProject {
             beat_duration: None,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipAutomationProject {
+    pub slot: usize,
+    pub lanes: Vec<AutomationLaneProject>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AutomationLaneProject {
+    pub target: ControlTargetProject,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    pub keyframes: Vec<AutomationKeyframeProject>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AutomationKeyframeProject {
+    /// 0 at the clip's in point, 1 at its out point.
+    pub position: f64,
+    pub value: f32,
+    #[serde(default)]
+    pub curve: AutomationCurveProject,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationCurveProject {
+    #[default]
+    Linear,
+    Smooth,
+    Step,
+    Exponential,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

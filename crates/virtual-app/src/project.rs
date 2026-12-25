@@ -1,11 +1,13 @@
 use virtual_core::{
-    AudioAnalysisSettings, AudioBinding, AudioMapMode, AudioMapper, ClockSource, ControlTarget,
-    MappingMode, MidiBinding, MidiMapper, MidiMessage, MidiMessageKind, Quantization,
+    AudioAnalysisSettings, AudioBinding, AudioMapMode, AudioMapper, AutomationKeyframe,
+    ClipAutomation, ClipAutomationLane, ClockSource, ControlTarget, CurveType, MappingMode,
+    MidiBinding, MidiMapper, MidiMessage, MidiMessageKind, Quantization,
 };
 use virtual_generate::{GeneratorSettings, RecursivePattern};
 use virtual_io::{
     AudioAnalysisProject, AudioInputProject, AudioMapModeProject, AudioMappingProject,
-    BlendModeProject, CameraProject, ClipLaunchModeProject, ClipPlaybackProject,
+    AutomationCurveProject, AutomationKeyframeProject, AutomationLaneProject, BlendModeProject,
+    CameraProject, ClipAutomationProject, ClipLaunchModeProject, ClipPlaybackProject,
     ClockSourceProject, ControlTargetProject, CrossfadeBusProject,
     DeckPackageModulationRouteProject, DeckPackageProject, DeckProject, EffectGroupProject,
     EffectParameterValueProject, EffectProject, EffectSlotProject, EffectTargetProject,
@@ -119,6 +121,14 @@ pub fn snapshot(
                             )
                         })
                         .collect(),
+                    clip_automation: (0..CLIPS_PER_DECK)
+                        .filter_map(|slot| {
+                            let address = ClipAddress { deck, slot };
+                            // An empty slot has nothing to automate.
+                            clips.path(address)?;
+                            clip_automation_to_project(slot, clips.automation(address)?)
+                        })
+                        .collect(),
                     selected_slot: clips.selected(deck),
                     active_slot: clips.active(deck),
                     level: live.level,
@@ -198,6 +208,65 @@ fn clip_playback_to_project(playback: ClipPlayback) -> ClipPlaybackProject {
         },
         beat_duration: playback.beat_duration,
     }
+}
+
+pub fn clip_automation_from_project(automation: &ClipAutomationProject) -> ClipAutomation {
+    ClipAutomation {
+        lanes: automation
+            .lanes
+            .iter()
+            .map(|lane| ClipAutomationLane {
+                target: target_from_project(lane.target),
+                enabled: lane.enabled,
+                keyframes: lane
+                    .keyframes
+                    .iter()
+                    .map(|key| AutomationKeyframe {
+                        position: key.position,
+                        value: key.value,
+                        interpolation: match key.curve {
+                            AutomationCurveProject::Linear => CurveType::Linear,
+                            AutomationCurveProject::Smooth => CurveType::Smooth,
+                            AutomationCurveProject::Step => CurveType::Step,
+                            AutomationCurveProject::Exponential => CurveType::Exponential,
+                        },
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+    .sanitized()
+}
+
+fn clip_automation_to_project(
+    slot: usize,
+    automation: &ClipAutomation,
+) -> Option<ClipAutomationProject> {
+    (!automation.is_empty()).then(|| ClipAutomationProject {
+        slot,
+        lanes: automation
+            .lanes
+            .iter()
+            .map(|lane| AutomationLaneProject {
+                target: target_to_project(lane.target),
+                enabled: lane.enabled,
+                keyframes: lane
+                    .keyframes
+                    .iter()
+                    .map(|key| AutomationKeyframeProject {
+                        position: key.position,
+                        value: key.value,
+                        curve: match key.interpolation {
+                            CurveType::Linear => AutomationCurveProject::Linear,
+                            CurveType::Smooth => AutomationCurveProject::Smooth,
+                            CurveType::Step => AutomationCurveProject::Step,
+                            CurveType::Exponential => AutomationCurveProject::Exponential,
+                        },
+                    })
+                    .collect(),
+            })
+            .collect(),
+    })
 }
 
 pub fn camera_from_project(camera: &CameraProject) -> CameraConfig {
@@ -1532,6 +1601,38 @@ mod tests {
             parameter_key: virtual_core::effect_parameter_key("recursive-2d", "iterations"),
         };
         assert_eq!(target_from_project(target_to_project(target)), target);
+    }
+
+    #[test]
+    fn clip_envelopes_survive_a_project_round_trip() {
+        let mut automation = ClipAutomation::default();
+        let lane = automation
+            .lane_for(ControlTarget::DeckLevel(1), 0.25)
+            .unwrap();
+        for (index, interpolation) in CurveType::ALL.into_iter().enumerate() {
+            lane.set_keyframe(AutomationKeyframe {
+                position: 0.2 * (index + 1) as f64,
+                value: 0.1 * index as f32,
+                interpolation,
+            });
+        }
+        automation
+            .lane_for(ControlTarget::Crossfader, 0.5)
+            .unwrap()
+            .enabled = false;
+        let saved = clip_automation_to_project(3, &automation).unwrap();
+        let mut file = ProjectFile::default();
+        file.decks[1].clip_automation.push(saved);
+        file.validate().unwrap();
+        let json = serde_json::to_string(&file).unwrap();
+        let loaded: ProjectFile = serde_json::from_str(&json).unwrap();
+        let loaded = &loaded.decks[1].clip_automation[0];
+        assert_eq!(loaded.slot, 3);
+        assert_eq!(clip_automation_from_project(loaded), automation);
+        assert!(clip_automation_to_project(0, &ClipAutomation::default()).is_none());
+
+        file.decks[1].clip_automation[0].lanes[0].keyframes[0].position = 2.0;
+        assert!(file.validate().is_err());
     }
 
     #[test]

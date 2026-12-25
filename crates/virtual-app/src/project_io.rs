@@ -156,6 +156,7 @@ impl State {
                 self.last_saved_project = Some(request.snapshot);
                 self.last_dirty_check = None;
                 self.recovery_path = None;
+                self.ui.recent_projects.note(&request.path);
                 self.project_status = format!("Saved {}", display_path(&request.path));
             }
             // The worker discards a snapshot equal to the saved project.
@@ -249,6 +250,16 @@ impl State {
         match dialog.pick_file() {
             Some(path) => self.open_project(path, false),
             None => self.project_status = "Open cancelled".to_owned(),
+        }
+    }
+
+    pub(crate) fn open_recent_project(&mut self, path: PathBuf) {
+        if path.is_file() {
+            self.open_project(path, false);
+        } else {
+            // Moved, deleted, or on a drive that is not mounted.
+            self.project_status = format!("{} is no longer there", display_path(&path));
+            self.ui.recent_projects.forget(&path);
         }
     }
 
@@ -394,6 +405,7 @@ impl State {
             self.ui.project_path = path.to_string_lossy().into_owned();
             let recovery = autosave_path(Some(&path), &self.workspace);
             self.recovery_path = recovery_is_newer(&path, &recovery).then_some(recovery);
+            self.ui.recent_projects.note(&path);
             self.project_status = format!("Opened {}", display_path(&path));
         }
     }
@@ -463,6 +475,14 @@ impl State {
                 if let Some(playback) = deck_project.clip_playback.get(slot) {
                     self.clips
                         .set_playback(address, project::clip_playback_from_project(*playback));
+                }
+                if let Some(automation) = deck_project
+                    .clip_automation
+                    .iter()
+                    .find(|automation| automation.slot == slot)
+                {
+                    self.clips
+                        .set_automation(address, project::clip_automation_from_project(automation));
                 }
                 let Some(path) = path else {
                     continue;

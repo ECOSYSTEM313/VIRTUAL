@@ -21,6 +21,7 @@ This matrix reflects the current source tree, not the aspirational MVP notes.
 | Modulation | Three LFOs and eight bipolar routes per deck across 18 continuous effect destinations |
 | OSC | Bounded OSC 1.0 UDP input/output, nested bundles, NTP-timetag scheduling, initial state snapshots, live health counters and origin-aware routes for mixer, decks, clips, scenes, tempo and output |
 | Musical control | Manual BPM, Tap, half/double, beat/bar phase and synchronized LFO divisions |
+| Clip envelopes | Up to eight per-clip curves over the clip's play range driving its deck, the crossfader or master; linear, smooth, step and exponential segments, ramp and gate shapes, saved with the project |
 | Audio modulation | Native input capture with interface channel selection, bounded queue, RMS/FFT bands, 8-band spectrum EQ with per-band gain and dB scale, transient, adaptive normalization, live meters, band-to-control mappings (continuous, trigger, gate) and thirteen audio plus beat/bar matrix sources |
 | Persistence | Atomic background save with persistent pending/failure status, save-before-open, autosave, recovery, asynchronous restore, automatic v1–v5-to-v6 loading, show-folder-relative media paths, stable project/take identity, deterministic seeds, active graph metadata and missing-media relinking |
 | Operator safety | Selected-deck primary editor, direct deck-row targeting, Show Mode performance lock enforced at UI and action level, fixed (non-scrolling) emergency toolbar, preflight rail covering devices, effects and saves, text-safe keyboard shortcuts and button/keyboard clip deletion |
@@ -46,7 +47,8 @@ target-specific `deck-v1` GPU contract.
 
 ## Not implemented
 
-- Recent-project list
-- OSC route expansion/discovery, NDI, Syphon/Spout and projection mapping
+- OSC route expansion/discovery and Syphon/Spout
+- Configurable keyboard shortcuts and MIDI controller feedback
+- Clip effects, transitions and keyframes on the Edit timeline
 - Developer ID signing, notarization and a pre-macOS-26 FFmpeg build (`--portable` bundles Homebrew FFmpeg)
 - Graph editor, Score view, Spatial view and compiled GPU node execution

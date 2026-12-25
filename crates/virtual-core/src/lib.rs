@@ -28,7 +28,7 @@ pub use audio_map::{
 pub use audio_visual::{AudioScope, AudioVisual, SCOPE_SAMPLES, WAVEFORM_BLOCK, WAVEFORM_COLUMNS};
 pub use automation::{
     AutomationKeyframe, ClipAutomation, ClipAutomationLane, CurveType, MAX_AUTOMATION_KEYFRAMES,
-    MAX_AUTOMATION_LANES, clip_position,
+    MAX_AUTOMATION_LANES, clip_position, is_automatable,
 };
 pub use clock::{Clock, FrameTime};
 pub use control::{

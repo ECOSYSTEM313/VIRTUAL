@@ -26,7 +26,7 @@ bundle="$staging/VIRTUAL"
 mkdir -p "$bundle/lib"
 cp "$release_dir/virtual" "$bundle/virtual"
 cp -R effects docs "$bundle/"
-cp LICENSE README.md "$bundle/"
+cp LICENSE README.md crates/virtual-app/assets/fonts/Inter-LICENSE.txt "$bundle/"
 : > "$bundle/virtual-portable"
 python3 scripts/package-linux-libs.py "$bundle"
 cat > "$bundle/VIRTUAL" <<'LAUNCHER'

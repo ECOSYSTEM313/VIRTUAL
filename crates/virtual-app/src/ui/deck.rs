@@ -1,6 +1,19 @@
 //! Per-deck controls: transport, transform, effects, LFOs and modulation.
+//!
+//! The controls are split into [`Section`]s so the inspector can show one at
+//! a time; every section can also be drawn off screen to deliver MIDI presses.
 
 use super::*;
+
+/// One page of deck controls.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Section {
+    /// Source, transport, blend and layer transform.
+    #[default]
+    Deck,
+    Effects,
+    Modulation,
+}
 
 pub(super) struct DeckControls<'a> {
     pub(super) palette: ThemePalette,
@@ -9,8 +22,6 @@ pub(super) struct DeckControls<'a> {
     pub(super) transport: &'a mut DeckTransport,
     pub(super) transform: &'a mut DeckTransform,
     pub(super) blend_mode: &'a mut LayerBlendMode,
-    pub(super) solo: &'a mut bool,
-    pub(super) bypassed: &'a mut bool,
     pub(super) effects: &'a mut DeckEffects,
     pub(super) lfos: &'a mut DeckLfos,
     /// Last rendered value of each modulation source, for the meters.
@@ -21,987 +32,918 @@ pub(super) struct DeckControls<'a> {
     pub(super) generator_window: &'a mut bool,
 }
 
-pub(super) fn draw_deck(
+pub(super) fn draw_section(
     ui: &mut egui::Ui,
     mixer: &mut FourDeckMixer,
     id: DeckId,
-    controls: DeckControls<'_>,
+    section: Section,
+    mut controls: DeckControls<'_>,
     actions: &mut Vec<UiAction>,
 ) {
-    let DeckControls {
-        palette,
-        midi_map,
-        show_mode,
-        transport,
-        transform,
-        blend_mode,
-        solo,
-        bypassed,
-        effects,
-        lfos,
-        mod_sources,
-        package,
-        packages,
-        generator,
-        generator_window,
-    } = controls;
-    let accent = palette.deck_color(id);
-    let selected = mixer.selected() == id;
-    let frame = egui::Frame::group(ui.style())
-        .fill(if selected {
-            palette.surface_tint(accent, if palette.dark { 0.14 } else { 0.08 })
-        } else {
-            ui.visuals().faint_bg_color
+    let area = ui
+        .push_id(("deck-section", id.index()), |ui| match section {
+            Section::Deck => {
+                // The last card is the structural one Show Mode locks.
+                let cards = if controls.show_mode { 2 } else { 3 };
+                widgets::columns(ui, cards, 290.0, |ui, card| match card {
+                    0 => {
+                        widgets::card(ui, "Source", |ui| {
+                            draw_source(ui, mixer, id, &mut controls, actions);
+                        });
+                    }
+                    1 => {
+                        widgets::card(ui, "Transport & mix", |ui| {
+                            draw_transport(ui, mixer, id, &mut controls, actions);
+                        });
+                    }
+                    _ => {
+                        widgets::card(ui, "Transform", |ui| {
+                            draw_transform(ui, id, &mut controls);
+                        });
+                    }
+                });
+            }
+            Section::Effects => draw_effects(ui, id, &mut controls, actions),
+            Section::Modulation => draw_modulation(ui, id, &mut controls, actions),
         })
-        .stroke(egui::Stroke::new(
-            if selected {
-                palette.outline_width + 1.0
-            } else {
-                palette.outline_width
-            },
-            if selected {
-                accent
-            } else {
-                ui.visuals().window_stroke.color
-            },
-        ))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(10.0);
+        .response;
+    drop_targets::register(ui, area.rect, drop_targets::DropTarget::Deck(id));
+}
 
-    let strip = frame.show(ui, |ui| {
-        // 340 keeps a strip usable inside the cascade's 380 px column; the
-        // grid cells simply grow past it.
-        ui.set_min_size([340.0, 165.0].into());
-        // Channel banding: every strip carries its deck colour whether or not
-        // it is selected, so an operator can find deck C without reading.
-        let (band, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
-        ui.painter().rect_filled(band, 2.0, accent);
-        ui.horizontal(|ui| {
-            if mappable(
-                ui,
-                midi_map,
-                ControlTarget::DeckSelect(id.index() as u8),
-                actions,
-                |ui| {
-                    ui.add(
-                        egui::Button::new(
-                            egui::RichText::new(format!("DECK {}", id.label()))
-                                .strong()
-                                .color(if selected {
-                                    accent
-                                } else {
-                                    ui.visuals().text_color()
-                                }),
-                        )
-                        .selected(selected),
-                    )
-                },
-            )
-            .clicked()
-            {
-                mixer.select(id);
-            }
-            ui.weak(if selected {
-                "drop target"
-            } else {
-                "click to target"
-            });
-            let eject_enabled = !show_mode && !matches!(mixer.deck(id).state, DeckState::Empty);
-            if buttons::midi_button(ui, &format!("deck.{}.eject", id.index()), &format!("Deck {} · Eject", id.label()), |ui| {
-                ui.add_enabled(eject_enabled, egui::Button::new("Eject"))
-            })
-            .clicked()
-            {
-                actions.push(UiAction::Eject(id));
-            }
-        });
-        ui.separator();
-
-        match &mixer.deck(id).state {
-            DeckState::Empty => {
-                ui.label("Empty");
-                ui.weak("Drop MOV, MP4, MKV, AVI, WebM, or MXF footage on this deck or one of its clip slots.");
-            }
-            DeckState::Loading { path } => {
-                ui.spinner();
-                ui.label(
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("Loading movie…"),
-                );
-                ui.weak("Probing codec and performance metadata…");
-            }
-            DeckState::Ready(movie) => {
-                ui.strong(&movie.display_name);
-                ui.horizontal(|ui| {
-                    ui.label(format!(
-                        "{} × {}",
-                        movie.visible_extent[0], movie.visible_extent[1]
-                    ));
-                    ui.label(movie.codec.to_uppercase());
-                    if let Some(rate) = movie.frame_rate {
-                        ui.label(format!(
-                            "{:.2} fps",
-                            rate.numerator as f64 / rate.denominator as f64
-                        ));
-                    }
-                    if let Some(duration) = movie.duration {
-                        ui.label(format!("{:.1}s", duration.as_seconds()));
-                    }
-                    if movie.decode_path == virtual_media::DecodePath::FfmpegVideo {
-                        ui.label(format!("{} keys", movie.keyframes.len()));
-                    }
-                });
-                let (label, color) = match movie.health {
-                    MediaHealth::StageReady => ("STAGE READY", palette.success),
-                    MediaHealth::Usable => ("USABLE", palette.accent),
-                    MediaHealth::Caution => ("CAUTION", palette.warning),
-                    MediaHealth::Problem => ("PROBLEM", palette.danger),
-                };
-                ui.colored_label(color, label);
-                ui.weak(&movie.health_reason);
-            }
-            DeckState::Live(config) => {
-                ui.colored_label(palette.success, "● LIVE CAMERA");
-                ui.strong(&config.device.label);
-                ui.horizontal(|ui| {
-                    ui.label(config.device.backend.to_uppercase());
-                    if let Some([width, height]) = config.requested_extent {
-                        ui.label(format!("{width} × {height}"));
-                    }
-                    if let Some(fps) = config.requested_fps {
-                        ui.label(format!("{fps} fps requested"));
-                    }
-                });
-                ui.weak("Non-seekable low-latency source");
-            }
-            DeckState::Generator(settings) => {
-                super::generator::draw_generator_summary(
-                    ui,
-                    id,
-                    settings,
-                    generator,
-                    palette,
-                    generator_window,
-                );
-            }
-            DeckState::Error { path, message } => {
-                ui.colored_label(palette.danger, "IMPORT ERROR");
-                ui.label(
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("Unknown file"),
-                );
-                ui.weak(message);
-            }
+fn draw_source(
+    ui: &mut egui::Ui,
+    mixer: &FourDeckMixer,
+    id: DeckId,
+    controls: &mut DeckControls<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let palette = controls.palette;
+    let generator = controls.generator;
+    let generator_window = &mut *controls.generator_window;
+    match &mixer.deck(id).state {
+        DeckState::Empty => {
+            ui.label("Empty");
+            ui.weak("Drop MOV, MP4, MKV, AVI, WebM, or MXF footage on this deck or one of its clip slots.");
         }
+        DeckState::Loading { path } => {
+            ui.spinner();
+            ui.label(
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Loading movie…"),
+            );
+            ui.weak("Probing codec and performance metadata…");
+        }
+        DeckState::Ready(movie) => {
+            ui.strong(&movie.display_name);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "{} × {}",
+                    movie.visible_extent[0], movie.visible_extent[1]
+                ));
+                ui.label(movie.codec.to_uppercase());
+                if let Some(rate) = movie.frame_rate {
+                    ui.label(format!(
+                        "{:.2} fps",
+                        rate.numerator as f64 / rate.denominator as f64
+                    ));
+                }
+                if let Some(duration) = movie.duration {
+                    ui.label(format!("{:.1}s", duration.as_seconds()));
+                }
+                if movie.decode_path == virtual_media::DecodePath::FfmpegVideo {
+                    ui.label(format!("{} keys", movie.keyframes.len()));
+                }
+            });
+            let (label, color) = match movie.health {
+                MediaHealth::StageReady => ("Stage ready", palette.success),
+                MediaHealth::Usable => ("Usable", palette.accent),
+                MediaHealth::Caution => ("Caution", palette.warning),
+                MediaHealth::Problem => ("Problem", palette.danger),
+            };
+            widgets::lamp(ui, color, label).on_hover_text(&movie.health_reason);
+        }
+        DeckState::Live(config) => {
+            ui.colored_label(palette.success, "Live input");
+            ui.strong(&config.device.label);
+            ui.horizontal(|ui| {
+                ui.label(config.device.backend.to_uppercase());
+                if let Some([width, height]) = config.requested_extent {
+                    ui.label(format!("{width} × {height}"));
+                }
+                if let Some(fps) = config.requested_fps {
+                    ui.label(format!("{fps} fps requested"));
+                }
+            });
+            ui.weak("Non-seekable low-latency source");
+        }
+        DeckState::Generator(settings) => {
+            super::generator::draw_generator_summary(
+                ui,
+                id,
+                settings,
+                generator,
+                palette,
+                generator_window,
+            );
+        }
+        DeckState::Error { path, message } => {
+            ui.colored_label(palette.danger, "Import error");
+            ui.label(
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Unknown file"),
+            );
+            ui.weak(message);
+        }
+    }
 
-        let deck = mixer.deck_mut(id);
+    let loaded = !matches!(mixer.deck(id).state, DeckState::Empty);
+    if buttons::midi_button(
+        ui,
+        &format!("deck.{}.eject", id.index()),
+        &format!("Deck {} · Eject", id.label()),
+        |ui| {
+            ui.add_enabled(!controls.show_mode && loaded, egui::Button::new("Eject"))
+                .on_hover_text("Unload this deck's source; its clip slot is kept")
+        },
+    )
+    .clicked()
+    {
+        actions.push(UiAction::Eject(id));
+    }
+}
+
+fn draw_transport(
+    ui: &mut egui::Ui,
+    mixer: &mut FourDeckMixer,
+    id: DeckId,
+    controls: &mut DeckControls<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let midi_map = controls.midi_map;
+    let show_mode = controls.show_mode;
+    let transport = &mut *controls.transport;
+    let blend_mode = &mut *controls.blend_mode;
+    let live = matches!(mixer.deck(id).state, DeckState::Live(_));
+    let generated = matches!(mixer.deck(id).state, DeckState::Generator(_));
+    if live || generated {
         ui.horizontal(|ui| {
             mappable(
                 ui,
                 midi_map,
-                ControlTarget::DeckLevel(id.index() as u8),
+                ControlTarget::DeckFreeze(id.index() as u8),
                 actions,
-                |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut deck.level, 0.0..=1.0)
-                            .text("level")
-                            .clamping(egui::SliderClamping::Always),
-                    )
-                },
+                |ui| ui.checkbox(&mut transport.frozen, "Freeze live frame"),
             );
-            if show_mode {
-                ui.weak(match deck.bus {
-                    CrossfadeBus::Left => "Bus A",
-                    CrossfadeBus::Right => "Bus B",
-                });
+            ui.weak(if generated {
+                "generator runs live; seek, loop and speed don't apply"
             } else {
-                buttons::midi_select(
-                    ui,
-                    &format!("deck.{}.bus_a", id.index()),
-                    &format!("Deck {} · Bus A", id.label()),
-                    &mut deck.bus,
-                    CrossfadeBus::Left,
-                    "Bus A",
-                );
-                buttons::midi_select(
-                    ui,
-                    &format!("deck.{}.bus_b", id.index()),
-                    &format!("Deck {} · Bus B", id.label()),
-                    &mut deck.bus,
-                    CrossfadeBus::Right,
-                    "Bus B",
-                );
-            }
+                "seek, loop and speed are unavailable for cameras"
+            });
         });
-        ui.horizontal(|ui| {
-            if buttons::midi_button(ui, &format!("deck.{}.solo", id.index()), &format!("Deck {} · Solo", id.label()), |ui| {
-                ui.selectable_label(*solo, "Solo")
-            })
-            .clicked()
-            {
-                *solo = !*solo;
-            }
-            if mappable(
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            let play = mappable(
                 ui,
                 midi_map,
-                ControlTarget::DeckMute(id.index() as u8),
+                ControlTarget::DeckPlay(id.index() as u8),
                 actions,
-                |ui| ui.selectable_label(*bypassed, "Bypass"),
+                |ui| ui.button(if transport.playing { "Pause" } else { "Play" }),
+            );
+            if play.clicked() {
+                transport.playing = !transport.playing;
+            }
+            let restart = mappable(
+                ui,
+                midi_map,
+                ControlTarget::DeckRestart(id.index() as u8),
+                actions,
+                |ui| ui.button("Restart"),
+            );
+            if restart.clicked() {
+                transport.restart();
+                actions.push(UiAction::Restart(id));
+            }
+            mappable(
+                ui,
+                midi_map,
+                ControlTarget::DeckFreeze(id.index() as u8),
+                actions,
+                |ui| ui.checkbox(&mut transport.frozen, "Freeze"),
+            );
+            buttons::midi_select(
+                ui,
+                &format!("deck.{}.loop", id.index()),
+                &format!("Deck {} · Loop", id.label()),
+                &mut transport.end_mode,
+                EndMode::Loop,
+                "Loop",
+            )
+            .on_hover_text("Repeat the clip between its In and Out points");
+            buttons::midi_select(
+                ui,
+                &format!("deck.{}.play_once", id.index()),
+                &format!("Deck {} · Play once", id.label()),
+                &mut transport.end_mode,
+                EndMode::OneShot,
+                "Play once",
+            )
+            .on_hover_text("Stop at the end of the clip");
+        });
+        mappable(
+            ui,
+            midi_map,
+            ControlTarget::DeckSpeed(id.index() as u8),
+            actions,
+            |ui| {
+                widgets::slider_row(
+                    ui,
+                    "Speed",
+                    egui::Slider::new(&mut transport.speed, 0.25..=4.0).logarithmic(true),
+                )
+            },
+        );
+    }
+    if !live
+        && !generated
+        && let Some(end) = transport
+            .duration
+            .filter(|end| end.is_finite() && *end > transport.in_point)
+    {
+        let start = transport.in_point;
+        let mut position = transport.position.clamp(start, end);
+        let mut seek = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.monospace(format!(
+                "{} / {}",
+                transport_time(position - start),
+                transport_time(end - start),
+            ));
+            if buttons::midi_button(
+                ui,
+                &format!("deck.{}.seek_back", id.index()),
+                &format!("Deck {} · Seek −10 s", id.label()),
+                |ui| ui.button("−10 s").on_hover_text("Seek back ten seconds"),
             )
             .clicked()
             {
-                *bypassed = !*bypassed;
+                position = (position - 10.0).max(start);
+                seek = true;
             }
-            if show_mode {
-                ui.weak(format!("Blend · {}", blend_mode_label(*blend_mode)));
-            } else {
-                egui::ComboBox::from_id_salt(format!("blend-mode-{}", id.label()))
-                    .selected_text(blend_mode_label(*blend_mode))
-                    .show_ui(ui, |ui| {
-                        ui.set_min_width(190.0);
-                        for group in BlendModeGroup::ALL {
-                            ui.label(egui::RichText::new(group.label()).weak().small());
-                            for mode in LayerBlendMode::ALL
-                                .into_iter()
-                                .filter(|mode| mode.group() == group)
-                            {
-                                buttons::midi_select(
-                                    ui,
-                                    &format!("deck.{}.blend.{}", id.index(), mode.code()),
-                                    &format!(
-                                        "Deck {} · Blend {}",
-                                        id.label(),
-                                        blend_mode_label(mode)
-                                    ),
-                                    blend_mode,
-                                    mode,
-                                    blend_mode_label(mode),
-                                )
-                                .on_hover_text(mode.hint());
-                            }
-                            ui.separator();
-                        }
-                    });
-                // Blend modes stay mappable while the picker is closed.
-                for mode in LayerBlendMode::ALL {
-                    if buttons::pressed(
-                        &format!("deck.{}.blend.{}", id.index(), mode.code()),
-                        &format!("Deck {} · Blend {}", id.label(), blend_mode_label(mode)),
-                    ) {
-                        *blend_mode = mode;
-                    }
-                }
+            if buttons::midi_button(
+                ui,
+                &format!("deck.{}.seek_forward", id.index()),
+                &format!("Deck {} · Seek +10 s", id.label()),
+                |ui| ui.button("+10 s").on_hover_text("Seek forward ten seconds"),
+            )
+            .clicked()
+            {
+                position = (position + 10.0).min(end);
+                seek = true;
             }
-            if *bypassed {
-                ui.weak("Layer excluded from composition");
-            } else if *solo {
-                ui.weak("Other non-solo decks isolated");
-            }
-        });
-        let live = matches!(mixer.deck(id).state, DeckState::Live(_));
-        let generated = matches!(mixer.deck(id).state, DeckState::Generator(_));
-        if live || generated {
-            ui.horizontal(|ui| {
-                mappable(
-                    ui,
-                    midi_map,
-                    ControlTarget::DeckFreeze(id.index() as u8),
-                    actions,
-                    |ui| ui.checkbox(&mut transport.frozen, "Freeze live frame"),
-                );
-                ui.weak(if generated {
-                    "generator runs live; seek, loop and speed don't apply"
-                } else {
-                    "seek, loop and speed are unavailable for cameras"
-                });
-            });
-        } else {
-            ui.horizontal(|ui| {
-                let play = mappable(
-                    ui,
-                    midi_map,
-                    ControlTarget::DeckPlay(id.index() as u8),
-                    actions,
-                    |ui| ui.button(if transport.playing { "Pause" } else { "Play" }),
-                );
-                if play.clicked() {
-                    transport.playing = !transport.playing;
-                }
-                let restart = mappable(
-                    ui,
-                    midi_map,
-                    ControlTarget::DeckRestart(id.index() as u8),
-                    actions,
-                    |ui| ui.button("Restart"),
-                );
-                if restart.clicked() {
-                    transport.restart();
-                    actions.push(UiAction::Restart(id));
-                }
-                mappable(
-                    ui,
-                    midi_map,
-                    ControlTarget::DeckFreeze(id.index() as u8),
-                    actions,
-                    |ui| ui.checkbox(&mut transport.frozen, "Freeze"),
-                );
-                buttons::midi_select(
-                    ui,
-                    &format!("deck.{}.loop", id.index()),
-                    &format!("Deck {} · Loop", id.label()),
-                    &mut transport.end_mode,
-                    EndMode::Loop,
-                    "Loop",
-                )
-                .on_hover_text("Repeat the clip between its In and Out points");
-                buttons::midi_select(
-                    ui,
-                    &format!("deck.{}.play_once", id.index()),
-                    &format!("Deck {} · Play once", id.label()),
-                    &mut transport.end_mode,
-                    EndMode::OneShot,
-                    "Play once",
-                )
-                .on_hover_text("Stop at the end of the clip");
-                mappable(
-                    ui,
-                    midi_map,
-                    ControlTarget::DeckSpeed(id.index() as u8),
-                    actions,
-                    |ui| {
-                        ui.add(
-                            egui::Slider::new(&mut transport.speed, 0.25..=4.0)
-                                .text("speed")
-                                .logarithmic(true),
-                        )
-                    },
-                );
-            });
-        }
-        if !live && !generated
-            && let Some(end) = transport.duration.filter(|end| end.is_finite() && *end > transport.in_point)
-        {
-            let start = transport.in_point;
-            let mut position = transport.position.clamp(start, end);
-            let mut seek = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("PLAYHEAD");
-                ui.monospace(format!(
-                    "{} / {}",
-                    transport_time(position - start),
-                    transport_time(end - start),
-                ));
-                if buttons::midi_button(ui, &format!("deck.{}.seek_back", id.index()), &format!("Deck {} · Seek −10 s", id.label()), |ui| {
-                    ui.button("−10 s").on_hover_text("Seek back ten seconds")
-                })
-                .clicked()
-                {
-                    position = (position - 10.0).max(start);
-                    seek = true;
-                }
-                if buttons::midi_button(ui, &format!("deck.{}.seek_forward", id.index()), &format!("Deck {} · Seek +10 s", id.label()), |ui| {
-                    ui.button("+10 s").on_hover_text("Seek forward ten seconds")
-                })
-                .clicked()
-                {
-                    position = (position + 10.0).min(end);
-                    seek = true;
-                }
-                seek |= ui.add(
+            seek |= ui
+                .add(
                     egui::DragValue::new(&mut position)
                         .range(start..=end)
                         .speed(0.1)
                         .max_decimals(3)
                         .prefix("Position ")
                         .suffix(" s"),
-                ).on_hover_text("Click to type an exact position in seconds, or drag to scrub").changed();
-            });
-            ui.scope(|ui| {
-                ui.spacing_mut().slider_width = ui.available_width();
-                seek |= ui.add(
+                )
+                .on_hover_text("Click to type an exact position in seconds, or drag to scrub")
+                .changed();
+        });
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = ui.available_width();
+            seek |= ui
+                .add(
                     egui::Slider::new(&mut position, start..=end)
                         .show_value(false)
                         .trailing_fill(true),
-                ).on_hover_text("Click or drag to seek within the clip's In/Out range").changed();
-            });
-            if seek {
-                transport.position = position.clamp(start, end);
-                actions.push(UiAction::Seek(id));
-            }
-        }
-        if !show_mode {
-            egui::CollapsingHeader::new("Layer transform")
-                .id_salt(format!("transform-{}", id.label()))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Source mode");
-                        buttons::midi_select(
-                            ui,
-                            &format!("deck.{}.source_fit", id.index()),
-                            &format!("Deck {} · Source Fit", id.label()),
-                            &mut transform.source_mode,
-                            SourceMode::Fit,
-                            "Fit",
-                        );
-                        buttons::midi_select(
-                            ui,
-                            &format!("deck.{}.source_fill", id.index()),
-                            &format!("Deck {} · Source Fill", id.label()),
-                            &mut transform.source_mode,
-                            SourceMode::Fill,
-                            "Fill",
-                        );
-                        buttons::midi_select(
-                            ui,
-                            &format!("deck.{}.source_stretch", id.index()),
-                            &format!("Deck {} · Source Stretch", id.label()),
-                            &mut transform.source_mode,
-                            SourceMode::Stretch,
-                            "Stretch",
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Slider::new(&mut transform.position[0], -2.0..=2.0)
-                                .text("position X"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut transform.position[1], -2.0..=2.0)
-                                .text("position Y"),
-                        );
-                    });
-                    ui.add(
-                        egui::Slider::new(&mut transform.scale, 0.05..=4.0)
-                            .text("scale")
-                            .logarithmic(true),
-                    );
-                    let mut degrees = transform.rotation * 360.0;
-                    if ui
-                        .add(egui::Slider::new(&mut degrees, -360.0..=360.0).text("rotation°"))
-                        .changed()
-                    {
-                        transform.rotation = degrees / 360.0;
-                    }
-                    ui.horizontal(|ui| {
-                        buttons::midi_toggle(
-                            ui,
-                            &format!("deck.{}.flip_horizontal", id.index()),
-                            &format!("Deck {} · Flip horizontal", id.label()),
-                            &mut transform.flip_horizontal,
-                            |ui, value| ui.checkbox(value, "Flip horizontal"),
-                        );
-                        buttons::midi_toggle(
-                            ui,
-                            &format!("deck.{}.flip_vertical", id.index()),
-                            &format!("Deck {} · Flip vertical", id.label()),
-                            &mut transform.flip_vertical,
-                            |ui, value| ui.checkbox(value, "Flip vertical"),
-                        );
-                        if buttons::midi_button(
-                            ui,
-                            &format!("deck.{}.reset_transform", id.index()),
-                            &format!("Deck {} · Reset transform", id.label()),
-                            |ui| ui.button("Reset transform"),
-                        )
-                        .clicked()
-                        {
-                            *transform = DeckTransform::default();
-                        }
-                    });
-                    ui.label("Crop");
-                    ui.columns(2, |columns| {
-                        columns[0].add(
-                            egui::Slider::new(&mut transform.crop[0], 0.0..=0.95).text("left"),
-                        );
-                        columns[0].add(
-                            egui::Slider::new(&mut transform.crop[1], 0.0..=0.95).text("right"),
-                        );
-                        columns[1]
-                            .add(egui::Slider::new(&mut transform.crop[2], 0.0..=0.95).text("top"));
-                        columns[1].add(
-                            egui::Slider::new(&mut transform.crop[3], 0.0..=0.95).text("bottom"),
-                        );
-                    });
-                    *transform = transform.sanitized();
-                });
-        }
-        let effect_controls = |ui: &mut egui::Ui| {
-            draw_deck_package(ui, id, show_mode, palette, accent, package, packages, actions);
-            ui.add_space(4.0);
-            if show_mode {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("LIVE DECK EFFECTS");
-                    ui.weak("Chain order and resets are locked in Show Mode.");
-                });
-            } else {
-                ui.strong("Effect chain");
-            }
-            let mut reorder = None;
-            let slot_count = effects.slots.len();
-            for index in 0..slot_count {
-                ui.horizontal(|ui| {
-                    let slot = &mut effects.slots[index];
-                    ui.monospace(format!("{}", index + 1));
-                    ui.label(slot.group.label());
-                    buttons::midi_toggle(
-                        ui,
-                        &format!("deck.{}.fx_slot.{index}.bypass", id.index()),
-                        &format!("Deck {} · FX slot {} bypass", id.label(), index + 1),
-                        &mut slot.bypassed,
-                        |ui, value| ui.checkbox(value, "Bypass"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut slot.mix, 0.0..=1.0)
-                            .text("wet")
-                            .show_value(true),
-                    );
-                    if !show_mode {
-                        if buttons::midi_button(
-                            ui,
-                            &format!("deck.{}.fx_slot.{index}.up", id.index()),
-                            &format!("Deck {} · FX slot {} earlier", id.label(), index + 1),
-                            |ui| {
-                                ui.add_enabled(index > 0, egui::Button::new("↑"))
-                                    .on_hover_text("Move earlier")
-                            },
-                        )
-                        .clicked()
-                        {
-                            reorder = Some((index, index - 1));
-                        }
-                        if buttons::midi_button(
-                            ui,
-                            &format!("deck.{}.fx_slot.{index}.down", id.index()),
-                            &format!("Deck {} · FX slot {} later", id.label(), index + 1),
-                            |ui| {
-                                ui.add_enabled(index + 1 < slot_count, egui::Button::new("↓"))
-                                    .on_hover_text("Move later")
-                            },
-                        )
-                        .clicked()
-                        {
-                            reorder = Some((index, index + 1));
-                        }
-                    }
-                });
-            }
-            if let Some((from, to)) = reorder {
-                effects.slots.swap(from, to);
-            }
-            if !show_mode {
-                ui.horizontal(|ui| {
-                    let preset_key = |preset: EffectPreset| {
-                        (
-                            format!("deck.{}.preset.{}", id.index(), preset.label()),
-                            format!("Deck {} · FX preset {}", id.label(), preset.label()),
-                        )
-                    };
-                    ui.menu_button("Load preset", |ui| {
-                        for preset in EffectPreset::ALL {
-                            let (key, label) = preset_key(preset);
-                            if buttons::midi_button(ui, &key, &label, |ui| {
-                                ui.button(preset.label())
-                            })
-                            .clicked()
-                            {
-                                *effects = DeckEffects::preset(preset);
-                                ui.close();
-                            }
-                        }
-                    });
-                    // Presets stay mappable while the menu is closed.
-                    for preset in EffectPreset::ALL {
-                        let (key, label) = preset_key(preset);
-                        if buttons::pressed(&key, &label) {
-                            *effects = DeckEffects::preset(preset);
-                        }
-                    }
-                    if buttons::midi_button(ui, &format!("deck.{}.reset_chain", id.index()), &format!("Deck {} · Reset FX chain", id.label()), |ui| {
-                        ui.button("Reset chain")
-                    })
-                    .clicked()
-                    {
-                        *effects = DeckEffects::default();
-                    }
-                    ui.weak(
-                        "Geometry is the UV prepass · Color and Stylize follow their relative order.",
-                    );
-                });
-            }
-            ui.separator();
-            // Every slider is a modulation and MIDI destination; `fx`
-            // pairs each with its stable effect-parameter index so map
-            // mode can arm it in place. The indices match
-            // `effect_parameter` in the app shell and must not be
-            // renumbered.
-            let mut fx = |ui: &mut egui::Ui, effect: u8, slider: egui::Slider<'_>| {
-                mappable(
-                    ui,
-                    midi_map,
-                    ControlTarget::EffectParameter {
-                        deck: id.index() as u8,
-                        effect,
-                        parameter: 0,
-                    },
-                    actions,
-                    |ui| ui.add(slider),
                 )
-            };
-            ui.columns(2, |columns| {
-                columns[0].label("Color");
+                .on_hover_text("Click or drag to seek within the clip's In/Out range")
+                .changed();
+        });
+        if seek {
+            transport.position = position.clamp(start, end);
+            actions.push(UiAction::Seek(id));
+        }
+    }
+    mappable(
+        ui,
+        midi_map,
+        ControlTarget::DeckLevel(id.index() as u8),
+        actions,
+        |ui| {
+            widgets::slider_row(
+                ui,
+                "Level",
+                egui::Slider::new(&mut mixer.deck_mut(id).level, 0.0..=1.0)
+                    .clamping(egui::SliderClamping::Always),
+            )
+        },
+    );
+    ui.horizontal(|ui| {
+        widgets::label_cell(
+            ui,
+            "Blend",
+            (ui.available_width() * 0.34).clamp(64.0, 132.0),
+        );
+        if show_mode {
+            ui.weak(blend_mode_label(*blend_mode));
+        } else {
+            egui::ComboBox::from_id_salt(format!("blend-mode-{}", id.label()))
+                .selected_text(blend_mode_label(*blend_mode))
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(190.0);
+                    for group in BlendModeGroup::ALL {
+                        ui.label(egui::RichText::new(group.label()).weak().small());
+                        for mode in LayerBlendMode::ALL
+                            .into_iter()
+                            .filter(|mode| mode.group() == group)
+                        {
+                            buttons::midi_select(
+                                ui,
+                                &format!("deck.{}.blend.{}", id.index(), mode.code()),
+                                &format!("Deck {} · Blend {}", id.label(), blend_mode_label(mode)),
+                                blend_mode,
+                                mode,
+                                blend_mode_label(mode),
+                            )
+                            .on_hover_text(mode.hint());
+                        }
+                        ui.separator();
+                    }
+                });
+            // Blend modes stay mappable while the picker is closed.
+            for mode in LayerBlendMode::ALL {
+                if buttons::pressed(
+                    &format!("deck.{}.blend.{}", id.index(), mode.code()),
+                    &format!("Deck {} · Blend {}", id.label(), blend_mode_label(mode)),
+                ) {
+                    *blend_mode = mode;
+                }
+            }
+        }
+    });
+}
+
+fn draw_transform(ui: &mut egui::Ui, id: DeckId, controls: &mut DeckControls<'_>) {
+    let transform = &mut *controls.transform;
+    ui.horizontal(|ui| {
+        for (mode, key, label) in [
+            (SourceMode::Fit, "source_fit", "Fit"),
+            (SourceMode::Fill, "source_fill", "Fill"),
+            (SourceMode::Stretch, "source_stretch", "Stretch"),
+        ] {
+            buttons::midi_select(
+                ui,
+                &format!("deck.{}.{key}", id.index()),
+                &format!("Deck {} · Source {label}", id.label()),
+                &mut transform.source_mode,
+                mode,
+                label,
+            );
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if buttons::midi_button(
+                ui,
+                &format!("deck.{}.reset_transform", id.index()),
+                &format!("Deck {} · Reset transform", id.label()),
+                |ui| ui.button("Reset"),
+            )
+            .clicked()
+            {
+                *transform = DeckTransform::default();
+            }
+        });
+    });
+    for (axis, label) in ["Position X", "Position Y"].into_iter().enumerate() {
+        widgets::slider_row(
+            ui,
+            label,
+            egui::Slider::new(&mut transform.position[axis], -2.0..=2.0),
+        );
+    }
+    widgets::slider_row(
+        ui,
+        "Scale",
+        egui::Slider::new(&mut transform.scale, 0.05..=4.0).logarithmic(true),
+    );
+    let mut degrees = transform.rotation * 360.0;
+    if widgets::slider_row(
+        ui,
+        "Rotation",
+        egui::Slider::new(&mut degrees, -360.0..=360.0).suffix("°"),
+    )
+    .changed()
+    {
+        transform.rotation = degrees / 360.0;
+    }
+    ui.horizontal(|ui| {
+        buttons::midi_toggle(
+            ui,
+            &format!("deck.{}.flip_horizontal", id.index()),
+            &format!("Deck {} · Flip horizontal", id.label()),
+            &mut transform.flip_horizontal,
+            |ui, value| ui.checkbox(value, "Flip horizontal"),
+        );
+        buttons::midi_toggle(
+            ui,
+            &format!("deck.{}.flip_vertical", id.index()),
+            &format!("Deck {} · Flip vertical", id.label()),
+            &mut transform.flip_vertical,
+            |ui, value| ui.checkbox(value, "Flip vertical"),
+        );
+    });
+    for (edge, label) in ["Crop left", "Crop right", "Crop top", "Crop bottom"]
+        .into_iter()
+        .enumerate()
+    {
+        widgets::slider_row(
+            ui,
+            label,
+            egui::Slider::new(&mut transform.crop[edge], 0.0..=0.95),
+        );
+    }
+    *transform = transform.sanitized();
+}
+
+fn draw_effects(
+    ui: &mut egui::Ui,
+    id: DeckId,
+    controls: &mut DeckControls<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    widgets::card(ui, "Algorithmic effect", |ui| {
+        draw_deck_package_body(ui, id, controls, actions);
+    });
+    widgets::card(ui, "Effect chain", |ui| {
+        draw_effect_chain(ui, id, controls.show_mode, controls.effects);
+    });
+    let midi_map = controls.midi_map;
+    let effects = &mut *controls.effects;
+    // Every slider is a modulation and MIDI destination; `fx` pairs each with
+    // its stable effect-parameter index so map mode can arm it in place. The
+    // indices match `effect_parameter` in the app shell and must not be
+    // renumbered.
+    let mut fx = |ui: &mut egui::Ui, effect: u8, label: &str, slider: egui::Slider<'_>| {
+        mappable(
+            ui,
+            midi_map,
+            ControlTarget::EffectParameter {
+                deck: id.index() as u8,
+                effect,
+                parameter: 0,
+            },
+            actions,
+            |ui| widgets::slider_row(ui, label, slider),
+        )
+    };
+    let unit = 0.0..=1.0_f32;
+    widgets::columns(ui, 4, 250.0, |ui, card| {
+        match card {
+            0 => widgets::card(ui, "Color", |ui| {
                 fx(
-                    &mut columns[0],
+                    ui,
                     0,
-                    egui::Slider::new(&mut effects.hue, -1.0..=1.0).text("hue"),
+                    "Hue",
+                    egui::Slider::new(&mut effects.hue, -1.0..=1.0),
                 );
                 fx(
-                    &mut columns[0],
+                    ui,
                     1,
-                    egui::Slider::new(&mut effects.contrast, 0.0..=4.0).text("contrast"),
+                    "Contrast",
+                    egui::Slider::new(&mut effects.contrast, 0.0..=4.0),
                 );
                 fx(
-                    &mut columns[0],
+                    ui,
                     2,
-                    egui::Slider::new(&mut effects.saturation, 0.0..=4.0).text("saturation"),
+                    "Saturation",
+                    egui::Slider::new(&mut effects.saturation, 0.0..=4.0),
                 );
                 fx(
-                    &mut columns[0],
+                    ui,
                     3,
-                    egui::Slider::new(&mut effects.black_level, 0.0..=0.95).text("black level"),
+                    "Black level",
+                    egui::Slider::new(&mut effects.black_level, 0.0..=0.95),
                 );
                 fx(
-                    &mut columns[0],
+                    ui,
                     4,
-                    egui::Slider::new(&mut effects.white_level, 0.01..=1.0).text("white level"),
+                    "White level",
+                    egui::Slider::new(&mut effects.white_level, 0.01..=1.0),
                 );
                 if effects.white_level <= effects.black_level {
                     effects.white_level = (effects.black_level + 0.01).min(1.0);
                 }
                 fx(
-                    &mut columns[0],
+                    ui,
                     5,
-                    egui::Slider::new(&mut effects.gamma, 0.1..=4.0).text("gamma"),
+                    "Gamma",
+                    egui::Slider::new(&mut effects.gamma, 0.1..=4.0),
                 );
                 fx(
-                    &mut columns[0],
+                    ui,
                     12,
-                    egui::Slider::new(&mut effects.bit_reduction, 0.0..=1.0).text("bit reduction"),
+                    "Bit reduction",
+                    egui::Slider::new(&mut effects.bit_reduction, unit.clone()),
                 );
                 fx(
-                    &mut columns[0],
+                    ui,
                     13,
-                    egui::Slider::new(&mut effects.blacklight, 0.0..=1.0).text("black light"),
+                    "Black light",
+                    egui::Slider::new(&mut effects.blacklight, unit.clone()),
                 );
-
-                columns[1].label("Geometry / stylize");
+            }),
+            1 => widgets::card(ui, "Geometry", |ui| {
                 buttons::midi_toggle(
-                    &mut columns[1],
+                    ui,
                     &format!("deck.{}.mirror", id.index()),
                     &format!("Deck {} · Mirror", id.label()),
                     &mut effects.mirror,
-                    |ui, value| ui.checkbox(value, "mirror"),
+                    |ui, value| ui.checkbox(value, "Mirror"),
                 );
                 fx(
-                    &mut columns[1],
-                    8,
-                    egui::Slider::new(&mut effects.neon, 0.0..=1.0).text("neon glow"),
-                );
-                fx(
-                    &mut columns[1],
+                    ui,
                     9,
-                    egui::Slider::new(&mut effects.fractal, 0.0..=1.0).text("fractal fold"),
+                    "Fractal fold",
+                    egui::Slider::new(&mut effects.fractal, unit.clone()),
                 );
                 fx(
-                    &mut columns[1],
+                    ui,
                     18,
-                    egui::Slider::new(&mut effects.spiral_fold, 0.0..=1.0).text("spiral fold"),
+                    "Spiral fold",
+                    egui::Slider::new(&mut effects.spiral_fold, unit.clone()),
                 );
                 fx(
-                    &mut columns[1],
+                    ui,
                     19,
-                    egui::Slider::new(&mut effects.kali_fold, 0.0..=1.0).text("kali fold"),
+                    "Kali fold",
+                    egui::Slider::new(&mut effects.kali_fold, unit.clone()),
                 );
                 fx(
-                    &mut columns[1],
+                    ui,
                     20,
-                    egui::Slider::new(&mut effects.koch_fold, 0.0..=1.0).text("koch fold"),
+                    "Koch fold",
+                    egui::Slider::new(&mut effects.koch_fold, unit.clone()),
                 );
                 fx(
-                    &mut columns[1],
-                    10,
-                    egui::Slider::new(&mut effects.jitter, 0.0..=1.0).text("scanline jitter"),
-                );
-                columns[1].strong("Distortion / jitter");
-                fx(
-                    &mut columns[1],
-                    21,
-                    egui::Slider::new(&mut effects.wave_distort, 0.0..=1.0).text("wave distortion"),
-                );
-                fx(
-                    &mut columns[1],
-                    22,
-                    egui::Slider::new(&mut effects.vortex_distort, 0.0..=1.0)
-                        .text("vortex distortion"),
-                );
-                fx(
-                    &mut columns[1],
-                    23,
-                    egui::Slider::new(&mut effects.block_jitter, 0.0..=1.0).text("block jitter"),
-                );
-                fx(
-                    &mut columns[1],
-                    24,
-                    egui::Slider::new(&mut effects.rgb_jitter, 0.0..=1.0).text("rgb jitter"),
-                );
-                columns[1].strong("Polynomial fractals");
-                fx(
-                    &mut columns[1],
+                    ui,
                     25,
-                    egui::Slider::new(&mut effects.julia_fold, 0.0..=1.0).text("julia fold"),
+                    "Julia fold",
+                    egui::Slider::new(&mut effects.julia_fold, unit.clone()),
                 );
                 fx(
-                    &mut columns[1],
+                    ui,
                     26,
-                    egui::Slider::new(&mut effects.polynomial_fold, 0.0..=1.0)
-                        .text("polynomial fold"),
-                );
-                columns[1].separator();
-                fx(
-                    &mut columns[1],
-                    11,
-                    egui::Slider::new(&mut effects.find_edges, 0.0..=1.0).text("find edges"),
+                    "Polynomial fold",
+                    egui::Slider::new(&mut effects.polynomial_fold, unit.clone()),
                 );
                 fx(
-                    &mut columns[1],
+                    ui,
                     6,
-                    egui::Slider::new(&mut effects.pixelate, 0.0..=0.1).text("pixelate"),
+                    "Pixelate",
+                    egui::Slider::new(&mut effects.pixelate, 0.0..=0.1),
+                );
+            }),
+            2 => widgets::card(ui, "Distortion", |ui| {
+                fx(
+                    ui,
+                    21,
+                    "Wave",
+                    egui::Slider::new(&mut effects.wave_distort, unit.clone()),
                 );
                 fx(
-                    &mut columns[1],
+                    ui,
+                    22,
+                    "Vortex",
+                    egui::Slider::new(&mut effects.vortex_distort, unit.clone()),
+                );
+                fx(
+                    ui,
+                    10,
+                    "Scanline jitter",
+                    egui::Slider::new(&mut effects.jitter, unit.clone()),
+                );
+                fx(
+                    ui,
+                    23,
+                    "Block jitter",
+                    egui::Slider::new(&mut effects.block_jitter, unit.clone()),
+                );
+                fx(
+                    ui,
+                    24,
+                    "RGB jitter",
+                    egui::Slider::new(&mut effects.rgb_jitter, unit.clone()),
+                );
+                fx(
+                    ui,
+                    11,
+                    "Find edges",
+                    egui::Slider::new(&mut effects.find_edges, unit.clone()),
+                );
+                fx(
+                    ui,
+                    7,
+                    "Luma key",
+                    egui::Slider::new(&mut effects.luma_key, unit.clone()),
+                );
+            }),
+            _ => widgets::card(ui, "Light", |ui| {
+                fx(
+                    ui,
+                    8,
+                    "Neon glow",
+                    egui::Slider::new(&mut effects.neon, unit.clone()),
+                );
+                fx(
+                    ui,
                     14,
-                    egui::Slider::new(&mut effects.bloom, 0.0..=1.0).text("bloom"),
+                    "Bloom",
+                    egui::Slider::new(&mut effects.bloom, unit.clone()),
                 )
                 .on_hover_text("Scatters light from the brightest parts of this layer only.");
                 // The shaping controls only matter once there is bloom to shape.
-                columns[1].add_enabled_ui(effects.bloom > 0.0, |ui| {
+                ui.add_enabled_ui(effects.bloom > 0.0, |ui| {
                     fx(
                         ui,
                         15,
-                        egui::Slider::new(&mut effects.bloom_threshold, 0.0..=1.0)
-                            .text("bloom threshold"),
+                        "Threshold",
+                        egui::Slider::new(&mut effects.bloom_threshold, unit.clone()),
                     );
                     fx(
                         ui,
                         16,
-                        egui::Slider::new(&mut effects.bloom_radius, 0.02..=1.0)
-                            .text("bloom radius"),
+                        "Radius",
+                        egui::Slider::new(&mut effects.bloom_radius, 0.02..=1.0),
                     );
                     fx(
                         ui,
                         17,
-                        egui::Slider::new(&mut effects.bloom_chroma, 0.0..=1.0)
-                            .text("bloom chroma"),
+                        "Chroma",
+                        egui::Slider::new(&mut effects.bloom_chroma, unit.clone()),
                     )
                     .on_hover_text("Spreads red further than blue, like real diffusion.");
                 });
-                fx(
-                    &mut columns[1],
-                    7,
-                    egui::Slider::new(&mut effects.luma_key, 0.0..=1.0).text("luma key"),
+            }),
+        };
+    });
+}
+
+fn draw_effect_chain(ui: &mut egui::Ui, id: DeckId, show_mode: bool, effects: &mut DeckEffects) {
+    let mut reorder = None;
+    let slot_count = effects.slots.len();
+    widgets::columns(ui, slot_count, 250.0, |ui, index| {
+        let slot = &mut effects.slots[index];
+        ui.horizontal(|ui| {
+            ui.label(widgets::strong(
+                ui,
+                format!("{}  {}", index + 1, slot.group.label()),
+            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !show_mode {
+                    for (key, name, label, hint, target) in [
+                        ("down", "later", "↓", "Move later", index + 1),
+                        ("up", "earlier", "↑", "Move earlier", index.wrapping_sub(1)),
+                    ] {
+                        if buttons::midi_button(
+                            ui,
+                            &format!("deck.{}.fx_slot.{index}.{key}", id.index()),
+                            &format!("Deck {} · FX slot {} {name}", id.label(), index + 1),
+                            |ui| {
+                                ui.add_enabled(target < slot_count, egui::Button::new(label))
+                                    .on_hover_text(hint)
+                            },
+                        )
+                        .clicked()
+                        {
+                            reorder = Some((index, target));
+                        }
+                    }
+                }
+                buttons::midi_toggle(
+                    ui,
+                    &format!("deck.{}.fx_slot.{index}.bypass", id.index()),
+                    &format!("Deck {} · FX slot {} bypass", id.label(), index + 1),
+                    &mut slot.bypassed,
+                    |ui, value| ui.checkbox(value, "Bypass"),
                 );
             });
-            ui.horizontal(|ui| {
-                if !show_mode
-                    && buttons::midi_button(
-                        ui,
-                        &format!("deck.{}.reset_effects", id.index()),
-                        &format!("Deck {} · Reset effects", id.label()),
-                        |ui| ui.button("Reset effects"),
-                    )
-                    .clicked()
-                {
-                    *effects = DeckEffects::default();
-                }
-                ui.weak("Effects run independently on this deck before mixing.");
-            });
-        };
-        if show_mode || selected {
-            ui.group(effect_controls);
-        } else {
-            egui::CollapsingHeader::new("GPU effects")
-                .id_salt(format!("effects-{}", id.label()))
-                .show(ui, effect_controls);
+        });
+        widgets::slider_row(ui, "Wet", egui::Slider::new(&mut slot.mix, 0.0..=1.0));
+    });
+    if let Some((from, to)) = reorder {
+        effects.slots.swap(from, to);
+    }
+    if show_mode {
+        ui.weak("Chain order, presets and resets are locked in Show Mode.");
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.weak("Presets");
+        for preset in EffectPreset::ALL {
+            if buttons::midi_button(
+                ui,
+                &format!("deck.{}.preset.{}", id.index(), preset.label()),
+                &format!("Deck {} · FX preset {}", id.label(), preset.label()),
+                |ui| ui.button(preset.label()),
+            )
+            .clicked()
+            {
+                *effects = DeckEffects::preset(preset);
+            }
         }
-        if !show_mode {
-            let active_lfos = lfos.lanes.iter().filter(|lfo| lfo.enabled).count();
-            let active_routes = lfos.routes.iter().filter(|route| route.enabled).count();
-            egui::CollapsingHeader::new(format!(
-                "LFOs + Mod Matrix · {active_lfos}/3 LFOs · {active_routes}/{MOD_ROUTES_PER_DECK} routes"
-            ))
-            .id_salt(format!("lfos-{}", id.label()))
-            .show(ui, |ui| {
-                ui.strong("Sources");
-                for (index, lfo) in lfos.lanes.iter_mut().enumerate() {
-                    let mut add_route = None;
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            mappable(
-                                ui,
-                                midi_map,
-                                ControlTarget::LfoParameter {
-                                    deck: id.index() as u8,
-                                    lfo: index as u8,
-                                    parameter: 0,
-                                },
-                                actions,
-                                |ui| ui.checkbox(&mut lfo.enabled, format!("LFO {}", index + 1)),
-                            );
-                            buttons::midi_toggle(
-                                ui,
-                                &format!("deck.{}.lfo.{index}.direct", id.index()),
-                                &format!("Deck {} · LFO {} direct", id.label(), index + 1),
-                                &mut lfo.direct_enabled,
-                                |ui, value| ui.checkbox(value, "Direct"),
-                            )
-                            .on_hover_text("Drive the destination below without a matrix route");
-                            ui.add_enabled_ui(lfo.direct_enabled, |ui| {
-                                egui::ComboBox::from_id_salt(format!(
-                                    "lfo-target-{}-{index}",
-                                    id.label()
-                                ))
-                                .selected_text(effect_target_label(lfo.target))
-                                .show_ui(ui, |ui| {
-                                    for target in EFFECT_TARGETS {
-                                        ui.selectable_value(
-                                            &mut lfo.target,
-                                            target,
-                                            effect_target_label(target),
-                                        );
-                                    }
-                                });
-                            });
-                            if buttons::midi_button(
-                                ui,
-                                &format!("deck.{}.lfo.{index}.add_route", id.index()),
-                                &format!("Deck {} · LFO {} add route", id.label(), index + 1),
-                                |ui| {
-                                    ui.small_button("+ Route").on_hover_text(
-                                        "Send this LFO to another destination through the matrix",
-                                    )
-                                },
-                            )
-                            .clicked()
-                            {
-                                add_route = Some(lfo.target);
-                            }
-                            if buttons::midi_button(
-                                ui,
-                                &format!("deck.{}.lfo.{index}.reset", id.index()),
-                                &format!("Deck {} · LFO {} reset", id.label(), index + 1),
-                                |ui| ui.small_button("Reset"),
-                            )
-                            .clicked()
-                            {
-                                *lfo = EffectLfo {
-                                    enabled: lfo.enabled,
-                                    target: lfo.target,
-                                    ..EffectLfo::default()
-                                };
+        ui.separator();
+        let mut reset = buttons::midi_button(
+            ui,
+            &format!("deck.{}.reset_chain", id.index()),
+            &format!("Deck {} · Reset FX chain", id.label()),
+            |ui| {
+                ui.button("Reset effects").on_hover_text(
+                    "Restore every built-in effect and the chain order. The algorithmic effect is kept.",
+                )
+            },
+        )
+        .clicked();
+        // The strip once had two reset buttons; both mappings keep working.
+        reset |= buttons::pressed(
+            &format!("deck.{}.reset_effects", id.index()),
+            &format!("Deck {} · Reset effects", id.label()),
+        );
+        if reset {
+            *effects = DeckEffects::default();
+        }
+    });
+}
+
+fn draw_modulation(
+    ui: &mut egui::Ui,
+    id: DeckId,
+    controls: &mut DeckControls<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let accent = controls.palette.deck_color(id);
+    let midi_map = controls.midi_map;
+    let mod_sources = controls.mod_sources;
+    let lfos = &mut *controls.lfos;
+    widgets::columns(ui, lfos.lanes.len(), 330.0, |ui, index| {
+        let lfo = &mut lfos.lanes[index];
+        let mut add_route = None;
+        widgets::card(ui, "", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                mappable(
+                    ui,
+                    midi_map,
+                    ControlTarget::LfoParameter {
+                        deck: id.index() as u8,
+                        lfo: index as u8,
+                        parameter: 0,
+                    },
+                    actions,
+                    |ui| ui.checkbox(&mut lfo.enabled, format!("LFO {}", index + 1)),
+                );
+                buttons::midi_toggle(
+                    ui,
+                    &format!("deck.{}.lfo.{index}.direct", id.index()),
+                    &format!("Deck {} · LFO {} direct", id.label(), index + 1),
+                    &mut lfo.direct_enabled,
+                    |ui, value| ui.checkbox(value, "Direct"),
+                )
+                .on_hover_text("Drive the destination below without a matrix route");
+                ui.add_enabled_ui(lfo.direct_enabled, |ui| {
+                    egui::ComboBox::from_id_salt(format!("lfo-target-{}-{index}", id.label()))
+                        .selected_text(effect_target_label(lfo.target))
+                        .show_ui(ui, |ui| {
+                            for target in EFFECT_TARGETS {
+                                ui.selectable_value(
+                                    &mut lfo.target,
+                                    target,
+                                    effect_target_label(target),
+                                );
                             }
                         });
-                        draw_lfo_shape(
-                            ui,
-                            egui::Id::new(("deck-lfo", id.index(), index)),
-                            &format!("deck.{}.lfo.{index}", id.index()),
-                            &format!("Deck {} · LFO {}", id.label(), index + 1),
-                            accent,
-                            lfo.enabled,
-                            mod_sources[index],
-                            LfoFields {
-                                waveform: &mut lfo.waveform,
-                                tempo_sync: &mut lfo.tempo_sync,
-                                rate_hz: &mut lfo.rate_hz,
-                                beats_per_cycle: &mut lfo.beats_per_cycle,
-                                depth: &mut lfo.depth,
-                                phase: &mut lfo.phase,
-                                offset: &mut lfo.offset,
-                                unipolar: &mut lfo.unipolar,
-                                invert: &mut lfo.invert,
-                            },
-                        );
-                    });
-                    if let Some(target) = add_route
-                        && let Some(route) = lfos.routes.iter_mut().find(|route| !route.enabled)
-                    {
-                        *route = ModulationRoute {
-                            enabled: true,
-                            source: index as u8,
-                            target,
-                            amount: 0.5,
-                        };
-                        lfo.enabled = true;
-                    }
+                });
+                if buttons::midi_button(
+                    ui,
+                    &format!("deck.{}.lfo.{index}.add_route", id.index()),
+                    &format!("Deck {} · LFO {} add route", id.label(), index + 1),
+                    |ui| {
+                        ui.small_button("+ Route").on_hover_text(
+                            "Send this LFO to another destination through the matrix",
+                        )
+                    },
+                )
+                .clicked()
+                {
+                    add_route = Some(lfo.target);
                 }
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("Modulation routes");
-                    ui.weak("One source can drive multiple destinations; negative amounts invert.");
-                });
-                ui.horizontal(|ui| {
-                    if buttons::midi_button(
-                        ui,
-                        &format!("deck.{}.routes.add", id.index()),
-                        &format!("Deck {} · Add mod route", id.label()),
-                        |ui| {
-                            ui.add_enabled(
-                                lfos.routes.iter().any(|route| !route.enabled),
-                                egui::Button::new("Add route"),
-                            )
-                        },
+                if buttons::midi_button(
+                    ui,
+                    &format!("deck.{}.lfo.{index}.reset", id.index()),
+                    &format!("Deck {} · LFO {} reset", id.label(), index + 1),
+                    |ui| ui.small_button("Reset"),
+                )
+                .clicked()
+                {
+                    *lfo = EffectLfo {
+                        enabled: lfo.enabled,
+                        target: lfo.target,
+                        ..EffectLfo::default()
+                    };
+                }
+            });
+            draw_lfo_shape(
+                ui,
+                egui::Id::new(("deck-lfo", id.index(), index)),
+                &format!("deck.{}.lfo.{index}", id.index()),
+                &format!("Deck {} · LFO {}", id.label(), index + 1),
+                accent,
+                lfo.enabled,
+                mod_sources[index],
+                LfoFields {
+                    waveform: &mut lfo.waveform,
+                    tempo_sync: &mut lfo.tempo_sync,
+                    rate_hz: &mut lfo.rate_hz,
+                    beats_per_cycle: &mut lfo.beats_per_cycle,
+                    depth: &mut lfo.depth,
+                    phase: &mut lfo.phase,
+                    offset: &mut lfo.offset,
+                    unipolar: &mut lfo.unipolar,
+                    invert: &mut lfo.invert,
+                },
+            );
+        });
+        if let Some(target) = add_route
+            && let Some(route) = lfos.routes.iter_mut().find(|route| !route.enabled)
+        {
+            *route = ModulationRoute {
+                enabled: true,
+                source: index as u8,
+                target,
+                amount: 0.5,
+            };
+            lfo.enabled = true;
+        }
+    });
+    widgets::card(ui, "Modulation routes", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if buttons::midi_button(
+                ui,
+                &format!("deck.{}.routes.add", id.index()),
+                &format!("Deck {} · Add mod route", id.label()),
+                |ui| {
+                    ui.add_enabled(
+                        lfos.routes.iter().any(|route| !route.enabled),
+                        egui::Button::new("Add route"),
                     )
-                    .clicked()
-                        && let Some(route) = lfos.routes.iter_mut().find(|route| !route.enabled)
-                    {
-                        route.enabled = true;
-                    }
-                    if buttons::midi_button(
-                        ui,
-                        &format!("deck.{}.routes.enable_all", id.index()),
-                        &format!("Deck {} · Enable all mod routes", id.label()),
-                        |ui| ui.button("Enable all"),
-                    )
-                    .clicked()
-                    {
-                        for route in &mut lfos.routes {
-                            route.enabled = true;
-                        }
-                    }
-                    if buttons::midi_button(
-                        ui,
-                        &format!("deck.{}.routes.mute_all", id.index()),
-                        &format!("Deck {} · Mute all mod routes", id.label()),
-                        |ui| ui.button("Mute all"),
-                    )
-                    .clicked()
-                    {
-                        for route in &mut lfos.routes {
-                            route.enabled = false;
-                        }
-                    }
-                    if buttons::midi_button(
-                        ui,
-                        &format!("deck.{}.routes.clear", id.index()),
-                        &format!("Deck {} · Clear mod routes", id.label()),
-                        |ui| ui.button("Clear routes"),
-                    )
-                    .clicked()
-                    {
-                        lfos.routes.fill(Default::default());
-                    }
-                });
+                },
+            )
+            .clicked()
+                && let Some(route) = lfos.routes.iter_mut().find(|route| !route.enabled)
+            {
+                route.enabled = true;
+            }
+            if buttons::midi_button(
+                ui,
+                &format!("deck.{}.routes.enable_all", id.index()),
+                &format!("Deck {} · Enable all mod routes", id.label()),
+                |ui| ui.button("Enable all"),
+            )
+            .clicked()
+            {
+                for route in &mut lfos.routes {
+                    route.enabled = true;
+                }
+            }
+            if buttons::midi_button(
+                ui,
+                &format!("deck.{}.routes.mute_all", id.index()),
+                &format!("Deck {} · Mute all mod routes", id.label()),
+                |ui| ui.button("Mute all"),
+            )
+            .clicked()
+            {
+                for route in &mut lfos.routes {
+                    route.enabled = false;
+                }
+            }
+            if buttons::midi_button(
+                ui,
+                &format!("deck.{}.routes.clear", id.index()),
+                &format!("Deck {} · Clear mod routes", id.label()),
+                |ui| ui.button("Clear routes"),
+            )
+            .clicked()
+            {
+                lfos.routes.fill(Default::default());
+            }
+        });
+        egui::ScrollArea::horizontal()
+            .id_salt("mod-matrix-scroll")
+            .show(ui, |ui| {
                 egui::Grid::new(format!("mod-matrix-{}", id.label()))
                     .num_columns(7)
                     .striped(true)
@@ -1046,8 +988,7 @@ pub(super) fn draw_deck(
                                 }
                             });
                             ui.add(
-                                egui::Slider::new(&mut route.amount, -1.0..=1.0)
-                                    .show_value(true),
+                                egui::Slider::new(&mut route.amount, -1.0..=1.0).show_value(true),
                             );
                             if buttons::midi_button(
                                 ui,
@@ -1074,7 +1015,7 @@ pub(super) fn draw_deck(
                                 ui,
                                 &format!("deck.{}.route.{index}.clear", id.index()),
                                 &format!("Deck {} · Route {} clear", id.label(), index + 1),
-                                |ui| ui.small_button("✕").on_hover_text("Clear this route"),
+                                |ui| ui.small_button("×").on_hover_text("Clear this route"),
                             )
                             .clicked()
                             {
@@ -1084,9 +1025,7 @@ pub(super) fn draw_deck(
                         }
                     });
             });
-        }
     });
-    drop_targets::register(ui, strip.response.rect, drop_targets::DropTarget::Deck(id));
 }
 
 pub(super) struct LfoFields<'a> {
@@ -1186,6 +1125,8 @@ pub(super) fn draw_lfo_shape(
                     }
                 });
         } else {
+            // Leave room for the value, its unit and the speed buttons.
+            ui.spacing_mut().slider_width = (ui.available_width() - 190.0).clamp(50.0, 220.0);
             ui.add(
                 egui::Slider::new(rate_hz, 0.01..=20.0)
                     .logarithmic(true)
@@ -1221,17 +1162,14 @@ pub(super) fn draw_lfo_shape(
             }
         }
     });
-    ui.horizontal_wrapped(|ui| {
-        ui.add(egui::Slider::new(depth, 0.0..=1.0).text("depth"));
-        ui.add(egui::Slider::new(phase, 0.0..=1.0).text("phase"));
-        if ui
-            .add(egui::Slider::new(offset, -1.0..=1.0).text("offset"))
-            .on_hover_text("Shifts the whole wave; double-click to reset")
-            .double_clicked()
-        {
-            *offset = 0.0;
-        }
-    });
+    widgets::slider_row(ui, "Depth", egui::Slider::new(depth, 0.0..=1.0));
+    widgets::slider_row(ui, "Phase", egui::Slider::new(phase, 0.0..=1.0));
+    if widgets::slider_row(ui, "Offset", egui::Slider::new(offset, -1.0..=1.0))
+        .on_hover_text("Shifts the whole wave; double-click to reset")
+        .double_clicked()
+    {
+        *offset = 0.0;
+    }
 }
 
 /// One cycle of the shaped wave (four for the random shapes) with the
@@ -1311,7 +1249,7 @@ pub(super) fn modulation_meter(ui: &mut egui::Ui, value: f32, color: egui::Color
     response.on_hover_text(format!("{value:+.2}"));
 }
 
-/// Large selectable tiles for picking an algorithmic effect package.
+/// Selectable chips for picking an algorithmic effect package.
 /// Returns true when the selection changed.
 /// `key` and `label` prefix each tile's MIDI-mappable button.
 #[allow(clippy::too_many_arguments)]
@@ -1375,16 +1313,10 @@ fn algorithm_tile(
     accent: egui::Color32,
     enabled: bool,
 ) -> egui::Response {
-    let text = egui::RichText::new(label).size(15.0).strong();
-    let text = if selected {
-        text.color(ui.visuals().strong_text_color())
-    } else {
-        text
-    };
     ui.add_enabled(
         enabled,
-        egui::Button::new(text)
-            .min_size(egui::vec2(136.0, 44.0))
+        egui::Button::new(label)
+            .min_size(egui::vec2(0.0, 26.0))
             .selected(selected)
             .fill(if selected {
                 palette.control_tint(accent, 0.55)
@@ -1392,67 +1324,96 @@ fn algorithm_tile(
                 palette.control
             })
             .stroke(egui::Stroke::new(
-                if selected {
-                    palette.outline_width + 1.5
-                } else {
-                    palette.outline_width
-                },
+                palette.outline_width,
                 if selected { accent } else { palette.stroke },
             )),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_deck_package(
+/// One generated package parameter: slider, toggle or choice, armed in place by
+/// MIDI map mode and from its right-click menu. Shared by deck and master.
+pub(super) fn package_parameter(
     ui: &mut egui::Ui,
-    id: DeckId,
-    show_mode: bool,
-    palette: ThemePalette,
-    accent: egui::Color32,
-    slot: &mut DeckPackageSlot,
-    packages: &[EffectDescriptor],
+    parameter: &virtual_render::EffectParameterSchema,
+    value: &mut f32,
+    target: ControlTarget,
     actions: &mut Vec<UiAction>,
 ) {
-    egui::Frame::group(ui.style())
-        .fill(palette.surface_tint(accent, if palette.dark { 0.18 } else { 0.10 }))
-        .stroke(egui::Stroke::new(palette.outline_width + 1.0, accent))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(10.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            draw_deck_package_body(ui, id, show_mode, palette, accent, slot, packages, actions);
+    let map = buttons::current_map();
+    let mut draw = |ui: &mut egui::Ui| match parameter.control {
+        EffectParameterControl::Slider => widgets::slider_row(
+            ui,
+            &parameter.label,
+            egui::Slider::new(value, parameter.minimum..=parameter.maximum),
+        ),
+        EffectParameterControl::Toggle => {
+            let mut enabled = *value >= 0.5;
+            let response = ui.checkbox(&mut enabled, &parameter.label);
+            if response.changed() {
+                *value = f32::from(enabled);
+            }
+            response
+        }
+        EffectParameterControl::Choice => {
+            let selected = parameter
+                .options
+                .iter()
+                .min_by(|left, right| {
+                    (left.value - *value)
+                        .abs()
+                        .total_cmp(&(right.value - *value).abs())
+                })
+                .map_or("Choose", |option| option.label.as_str());
+            ui.horizontal(|ui| {
+                let name = (ui.available_width() * 0.34).clamp(64.0, 132.0);
+                widgets::label_cell(ui, &parameter.label, name);
+                egui::ComboBox::from_id_salt(("package-choice", parameter.id.as_str()))
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for option in &parameter.options {
+                            ui.selectable_value(value, option.value, &option.label);
+                        }
+                    })
+                    .response
+            })
+            .inner
+        }
+    };
+    let response = match &map {
+        Some(map) => mappable(ui, map, target, actions, draw),
+        None => draw(ui),
+    };
+    if map.is_some_and(|map| !map.active) {
+        response.context_menu(|ui| {
+            if ui.button("MIDI learn").clicked() {
+                actions.push(UiAction::MidiLearn(target));
+                ui.close();
+            }
+            if ui.button("Clear MIDI mapping").clicked() {
+                actions.push(UiAction::MidiClearTarget(target));
+                ui.close();
+            }
         });
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_deck_package_body(
     ui: &mut egui::Ui,
     id: DeckId,
-    show_mode: bool,
-    palette: ThemePalette,
-    accent: egui::Color32,
-    slot: &mut DeckPackageSlot,
-    packages: &[EffectDescriptor],
+    controls: &mut DeckControls<'_>,
     actions: &mut Vec<UiAction>,
 ) {
-    let selected = packages
-        .iter()
-        .find(|candidate| candidate.id == slot.package_id);
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new("◆ ALGORITHMIC FX")
-                .size(20.0)
-                .strong()
-                .color(accent),
-        );
-        ui.label(
-            egui::RichText::new(selected.map_or("Off", |package| package.name.as_str()))
-                .size(18.0)
-                .strong(),
-        );
-    });
+    let palette = controls.palette;
+    let accent = palette.deck_color(id);
+    let show_mode = controls.show_mode;
+    let packages = controls.packages;
+    let slot = &mut *controls.package;
     if show_mode {
-        ui.weak("Algorithm choice is locked in Show Mode.");
+        let name = packages
+            .iter()
+            .find(|candidate| candidate.id == slot.package_id)
+            .map_or("Off", |package| package.name.as_str());
+        ui.label(widgets::strong(ui, name));
     } else if algorithm_tiles(
         ui,
         &format!("deck.{}.algorithm", id.index()),
@@ -1482,97 +1443,69 @@ fn draw_deck_package_body(
     }
 
     if slot.package_id.is_empty() {
-        ui.weak("Select a deck-v1 package to run it before this layer is blended.");
         return;
     }
-    ui.add_space(4.0);
+    ui.add_space(2.0);
     ui.horizontal(|ui| {
-        let bypass = egui::Button::new(
-            egui::RichText::new(if slot.bypassed { "BYPASSED" } else { "ACTIVE" })
-                .size(15.0)
-                .strong(),
-        )
-        .min_size(egui::vec2(110.0, 34.0))
-        .fill(if slot.bypassed {
-            palette.control_tint(palette.warning, 0.35)
-        } else {
-            palette.control_tint(palette.success, 0.35)
-        });
-        if buttons::midi_button(
+        buttons::midi_toggle(
             ui,
             &format!("deck.{}.algorithm.bypass", id.index()),
             &format!("Deck {} · Algorithm bypass", id.label()),
-            |ui| {
-                ui.add(bypass)
-                    .on_hover_text("Toggle the algorithm without losing its settings")
-            },
+            &mut slot.bypassed,
+            |ui, value| ui.checkbox(value, "Bypass"),
         )
-        .clicked()
-        {
-            slot.bypassed = !slot.bypassed;
-        }
-        ui.spacing_mut().slider_width = (ui.available_width() - 60.0).clamp(120.0, 320.0);
-        ui.add(egui::Slider::new(&mut slot.mix, 0.0..=1.0).text("wet"));
+        .on_hover_text("Skip the algorithm without losing its settings");
+        ui.scope(|ui| {
+            ui.set_max_width(320.0);
+            widgets::slider_row(ui, "Wet", egui::Slider::new(&mut slot.mix, 0.0..=1.0));
+        });
     });
     let Some(package) = packages
         .iter()
         .find(|candidate| candidate.id == slot.package_id)
     else {
         ui.colored_label(
-            ui.visuals().warn_fg_color,
+            palette.warning,
             format!(
-                "Package {:?} is unavailable; deck passes through.",
+                "Package {:?} is unavailable; the deck passes through.",
                 slot.package_id
             ),
         );
         return;
     };
-    if !package.description.is_empty() && !show_mode {
-        ui.weak(&package.description);
-    }
-    if !package.presets.is_empty() && !show_mode {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Looks");
-            for preset in &package.presets {
-                let response = buttons::midi_button(
-                    ui,
-                    &format!("deck.{}.look.{}", id.index(), preset.label),
-                    &format!("Deck {} · Look {}", id.label(), preset.label),
-                    |ui| {
-                        ui.add(
-                            egui::Button::new(egui::RichText::new(&preset.label).size(14.0))
-                                .min_size(egui::vec2(0.0, 28.0)),
-                        )
-                    },
-                );
-                let response = if preset.description.is_empty() {
-                    response
-                } else {
-                    response.on_hover_text(&preset.description)
-                };
-                if response.clicked() {
-                    for (parameter_id, preset_value) in &preset.values {
-                        if let Some(value) = slot
-                            .parameters
-                            .iter_mut()
-                            .find(|value| value.id == *parameter_id)
-                        {
-                            value.value = *preset_value;
+    if !show_mode {
+        if !package.presets.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Looks");
+                for preset in &package.presets {
+                    let response = buttons::midi_button(
+                        ui,
+                        &format!("deck.{}.look.{}", id.index(), preset.label),
+                        &format!("Deck {} · Look {}", id.label(), preset.label),
+                        |ui| ui.button(&preset.label),
+                    );
+                    let response = if preset.description.is_empty() {
+                        response
+                    } else {
+                        response.on_hover_text(&preset.description)
+                    };
+                    if response.clicked() {
+                        for (parameter_id, preset_value) in &preset.values {
+                            if let Some(value) = slot
+                                .parameters
+                                .iter_mut()
+                                .find(|value| value.id == *parameter_id)
+                            {
+                                value.value = *preset_value;
+                            }
                         }
                     }
                 }
-            }
-        });
-    }
-    if !show_mode {
-        let mut previous_group = None::<&str>;
-        for parameter in &package.parameters {
-            let group = parameter.group.trim();
-            if !group.is_empty() && previous_group != Some(group) {
-                ui.strong(group);
-                previous_group = Some(group);
-            }
-            let value_index = slot
+            });
+        }
+        let package_id = slot.package_id.clone();
+        package_parameters(ui, package, |ui, parameter| {
+            let index = slot
                 .parameters
                 .iter()
                 .position(|value| value.id == parameter.id)
@@ -1583,114 +1516,100 @@ fn draw_deck_package_body(
                     });
                     slot.parameters.len() - 1
                 });
-            match parameter.control {
-                EffectParameterControl::Slider => {
-                    ui.add(
-                        egui::Slider::new(
-                            &mut slot.parameters[value_index].value,
-                            parameter.minimum..=parameter.maximum,
-                        )
-                        .text(&parameter.label),
-                    );
-                }
-                EffectParameterControl::Toggle => {
-                    let mut enabled = slot.parameters[value_index].value >= 0.5;
-                    if ui.checkbox(&mut enabled, &parameter.label).changed() {
-                        slot.parameters[value_index].value = f32::from(enabled);
-                    }
-                }
-                EffectParameterControl::Choice => {
-                    let selected = parameter
-                        .options
-                        .iter()
-                        .min_by(|left, right| {
-                            (left.value - slot.parameters[value_index].value)
-                                .abs()
-                                .total_cmp(
-                                    &(right.value - slot.parameters[value_index].value).abs(),
-                                )
-                        })
-                        .map_or("Choose", |option| option.label.as_str());
-                    ui.horizontal(|ui| {
-                        ui.label(&parameter.label);
-                        egui::ComboBox::from_id_salt((
-                            "deck-package-choice",
-                            id.index(),
-                            parameter.id.as_str(),
-                        ))
-                        .selected_text(selected)
-                        .show_ui(ui, |ui| {
-                            for option in &parameter.options {
-                                ui.selectable_value(
-                                    &mut slot.parameters[value_index].value,
-                                    option.value,
-                                    &option.label,
-                                );
-                            }
-                        });
-                    });
-                }
-            }
-            let target = ControlTarget::DeckEffectParameter {
-                deck: id.index() as u8,
-                parameter_key: effect_parameter_key(&slot.package_id, &parameter.id),
-            };
-            ui.horizontal(|ui| {
-                if ui.small_button("MIDI learn").clicked() {
-                    actions.push(UiAction::MidiLearn(target));
-                }
-                if ui.small_button("Clear").clicked() {
-                    actions.push(UiAction::MidiClearTarget(target));
-                }
-            });
-        }
-        egui::CollapsingHeader::new("Package modulation")
-            .id_salt(("deck-package-modulation", id.index()))
-            .default_open(false)
-            .show(ui, |ui| {
-                for (route_index, route) in slot.modulation.iter_mut().enumerate() {
-                    ui.horizontal_wrapped(|ui| {
-                        buttons::midi_toggle(
-                            ui,
-                            &format!("deck.{}.package_route.{route_index}", id.index()),
-                            &format!("Deck {} · Package route {}", id.label(), route_index + 1),
-                            &mut route.enabled,
-                            |ui, value| ui.checkbox(value, format!("Route {}", route_index + 1)),
-                        );
-                        mod_source_combo(
-                            ui,
-                            ("deck-package-mod-source", id.index(), route_index),
-                            &mut route.source,
-                        );
-                        let selected = package
-                            .parameters
-                            .iter()
-                            .find(|parameter| {
-                                effect_parameter_key(&package.id, &parameter.id)
-                                    == route.parameter_key
-                            })
-                            .map_or("Choose parameter", |parameter| parameter.label.as_str());
-                        egui::ComboBox::from_id_salt((
-                            "deck-package-mod-target",
-                            id.index(),
-                            route_index,
-                        ))
-                        .selected_text(selected)
-                        .show_ui(ui, |ui| {
-                            for parameter in &package.parameters {
-                                ui.selectable_value(
-                                    &mut route.parameter_key,
-                                    effect_parameter_key(&package.id, &parameter.id),
-                                    &parameter.label,
-                                );
-                            }
-                        });
-                        ui.add(egui::Slider::new(&mut route.amount, -1.0..=1.0).text("amount"));
-                    });
-                }
-            });
+            package_parameter(
+                ui,
+                parameter,
+                &mut slot.parameters[index].value,
+                ControlTarget::DeckEffectParameter {
+                    deck: id.index() as u8,
+                    parameter_key: effect_parameter_key(&package_id, &parameter.id),
+                },
+                actions,
+            );
+        });
+        draw_package_modulation(ui, id, slot, package);
     }
     slot.sanitize();
+}
+
+/// Lay a package's parameters out in columns, one block per named group.
+pub(super) fn package_parameters(
+    ui: &mut egui::Ui,
+    package: &EffectDescriptor,
+    mut add: impl FnMut(&mut egui::Ui, &virtual_render::EffectParameterSchema),
+) {
+    let mut groups: Vec<(&str, Vec<&virtual_render::EffectParameterSchema>)> = Vec::new();
+    for parameter in &package.parameters {
+        let group = parameter.group.trim();
+        match groups.last_mut() {
+            Some((name, members)) if *name == group || group.is_empty() => members.push(parameter),
+            _ => groups.push((group, vec![parameter])),
+        }
+    }
+    if groups.is_empty() {
+        return;
+    }
+    widgets::columns(ui, groups.len(), 250.0, |ui, index| {
+        let (name, members) = &groups[index];
+        if !name.is_empty() {
+            widgets::title(ui, name);
+        }
+        for parameter in members {
+            add(ui, parameter);
+        }
+        ui.add_space(4.0);
+    });
+}
+
+fn draw_package_modulation(
+    ui: &mut egui::Ui,
+    id: DeckId,
+    slot: &mut DeckPackageSlot,
+    package: &EffectDescriptor,
+) {
+    let active = slot.modulation.iter().filter(|route| route.enabled).count();
+    egui::CollapsingHeader::new(format!(
+        "Package modulation · {active}/{} routes",
+        slot.modulation.len()
+    ))
+    .id_salt(("deck-package-modulation", id.index()))
+    .show(ui, |ui| {
+        for (route_index, route) in slot.modulation.iter_mut().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                buttons::midi_toggle(
+                    ui,
+                    &format!("deck.{}.package_route.{route_index}", id.index()),
+                    &format!("Deck {} · Package route {}", id.label(), route_index + 1),
+                    &mut route.enabled,
+                    |ui, value| ui.checkbox(value, format!("Route {}", route_index + 1)),
+                );
+                mod_source_combo(
+                    ui,
+                    ("deck-package-mod-source", id.index(), route_index),
+                    &mut route.source,
+                );
+                let selected = package
+                    .parameters
+                    .iter()
+                    .find(|parameter| {
+                        effect_parameter_key(&package.id, &parameter.id) == route.parameter_key
+                    })
+                    .map_or("Choose parameter", |parameter| parameter.label.as_str());
+                egui::ComboBox::from_id_salt(("deck-package-mod-target", id.index(), route_index))
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for parameter in &package.parameters {
+                            ui.selectable_value(
+                                &mut route.parameter_key,
+                                effect_parameter_key(&package.id, &parameter.id),
+                                &parameter.label,
+                            );
+                        }
+                    });
+                ui.add(egui::Slider::new(&mut route.amount, -1.0..=1.0).text("Amount"));
+            });
+        }
+    });
 }
 
 pub(super) const EFFECT_TARGETS: [EffectTarget; 27] = [

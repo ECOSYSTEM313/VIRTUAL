@@ -12,7 +12,7 @@ use virtual_generate::{
 use virtual_media::{DeckId, DeckState, FourDeckMixer};
 
 use super::theme::ThemePalette;
-use super::{UiAction, UiState, buttons};
+use super::{UiAction, UiState, buttons, widgets};
 
 /// Pattern picker grouped by dimensionality, for the compact source loader.
 fn pattern_combo(ui: &mut egui::Ui, id: &str, pattern: &mut RecursivePattern) {
@@ -43,14 +43,14 @@ pub(super) fn draw_generator_source(
 ) {
     ui.push_id(("generator-source", deck.index()), |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Generator · recursive geometry");
+            ui.label("Generator");
             pattern_combo(ui, "pattern", &mut state.generator_pattern);
             if buttons::midi_button(
                 ui,
                 &format!("generator.{}.load", deck.index()),
                 &format!("Deck {} · Load generator", deck.label()),
                 |ui| {
-                    ui.button(format!("Load to Deck {}", deck.label()))
+                    ui.button(format!("Load to deck {}", deck.label()))
                         .on_hover_text(
                             "Replaces this deck's clip or video input with a live generator \
                              and opens its controls",
@@ -118,7 +118,7 @@ pub(super) fn draw_generator_summary(
     window_open: &mut bool,
 ) {
     ui.horizontal_wrapped(|ui| {
-        ui.colored_label(palette.success, "◆ GENERATOR");
+        widgets::lamp(ui, palette.success, "Generator");
         ui.strong(settings.pattern.label());
         if buttons::midi_nav_button(
             ui,

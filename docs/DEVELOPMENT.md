@@ -48,6 +48,17 @@ cargo test --workspace
 cargo build --release --locked -p virtual-app
 ```
 
+To look at the interface without a window, a projector or media, render every
+workspace to PNG:
+
+```sh
+cargo test -p virtual-app ui_snapshots -- --ignored
+open target/ui-snapshots
+```
+
+`VIRTUAL_SNAPSHOT_ONLY=session,setup-1280` limits it to matching names. The
+ordinary test run draws the same screens and checks that they lay out.
+
 `cargo test` includes headless GPU readback tests in `virtual-render`, so it
 needs a Mac with a working Metal device. Two tests are `#[ignore]`d: an
 Ableton Link test that needs local-network multicast, and the decoder soak.
